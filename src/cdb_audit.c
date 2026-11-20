@@ -20,6 +20,7 @@
 
 #define AUDIT_MAX_PAYLOAD 3900u
 
+/* 16-byte audit key: 8-byte big-endian timestamp with the high (sign) bit flipped so negative and positive timestamps sort correctly, followed by the 8-byte big-endian sequence number. */
 static void make_audit_key(uint8_t out[16], int64_t ts, uint64_t seq)
 {
     cdb_store_u64(out, (uint64_t)ts ^ (UINT64_C(1) << 63), CDB_ORDER_BIG);
