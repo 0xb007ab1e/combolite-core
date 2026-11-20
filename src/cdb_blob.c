@@ -50,6 +50,7 @@ cdb_status cdb_blob_write_begin(cdb_pager *p, uint64_t store_id, uint8_t *scratc
     return CDB_OK;
 }
 
+/* Appends len bytes from data into the writer's current overflow-page scratch buffer, spilling to a freshly allocated page when the current one fills, and updates the running content hash. */
 cdb_status cdb_blob_write_chunk(cdb_blob_writer *w, const void *data, size_t len)
 {
     const uint8_t *src = (const uint8_t *)data;
