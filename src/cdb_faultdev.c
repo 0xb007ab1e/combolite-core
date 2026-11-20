@@ -78,6 +78,7 @@ static cdb_status fd_read(void *ctx, uint64_t offset, void *buf, size_t len)
     return CDB_OK;
 }
 
+/* Programs len bytes from buf into the backing store at offset, honoring flash set-without-erase rules and the crash/fault counters. */
 static cdb_status fd_program(void *ctx, uint64_t offset, const void *buf, size_t len)
 {
     cdb_faultdev *d = (cdb_faultdev *)ctx;
