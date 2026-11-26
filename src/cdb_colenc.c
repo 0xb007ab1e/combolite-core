@@ -933,6 +933,16 @@ cdb_status cdb_colenc_next(cdb_colenc_reader *r, const uint8_t **item, size_t *i
         *done = 1;
         return CDB_OK;
     }
+    /*
+     * #23/F5c completion: a reader with items still to produce but a NULL data
+     * base must fail closed BEFORE any `r->data + r->pos` is formed below --
+     * `NULL + 0` is itself undefined (clang -fsanitize=pointer-overflow traps
+     * it), so parse_item's own NULL guard is reached too late. Behaviour is
+     * unchanged for valid input (data != NULL) and identical to the previous
+     * typed CDB_E_INVALID_ARG for the degenerate NULL-data case.
+     */
+    if (r->data == NULL)
+        return fail(r, CDB_E_INVALID_ARG);
     *done = 0;
     switch (r->enc) {
     case CDB_COLENC_PLAIN:
