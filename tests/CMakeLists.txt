@@ -284,3 +284,6 @@ cdb_add_test(test_db_query_edge)
 cdb_add_test(test_blob_external)
 cdb_add_test(test_doc_compress)
 cdb_add_test(test_proc_blob_opcode)
+
+# --- #18 coverage ratchet: src/cdb_blob.c residual error/edge/branch paths ---
+cdb_add_test(test_cdb_blob_ratchet)

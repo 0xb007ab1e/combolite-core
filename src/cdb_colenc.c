@@ -933,6 +933,14 @@ cdb_status cdb_colenc_next(cdb_colenc_reader *r, const uint8_t **item, size_t *i
         *done = 1;
         return CDB_OK;
     }
+    /* Fail closed on a column that declares items (n > 0) yet carries no backing
+       bytes (data == NULL, len == 0) -- reader_init accepts this shape because its
+       guard only rejects data==NULL with len>0. Returning here before any
+       `r->data + r->pos` arithmetic both reports the malformed input as
+       CDB_E_INVALID_ARG and avoids forming `NULL + 0`, which is undefined
+       behaviour (C11 6.5.6/8) that the clang/UBSan build traps. */
+    if (r->data == NULL)
+        return fail(r, CDB_E_INVALID_ARG);
     *done = 0;
     switch (r->enc) {
     case CDB_COLENC_PLAIN:
