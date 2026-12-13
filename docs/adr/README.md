@@ -53,3 +53,4 @@ Use the template below; number sequentially (`NNNN-kebab-title.md`). Status is o
 | [0011](0011-opaque-public-facade.md) | Opaque public facade (heap-backed) for consumers that can heap; white-box core stays private | Superseded by 0012 |
 | [0012](0012-dual-build-core-and-direct-consumption.md) | Dual-build core (embeddable default + concurrent flagged) + direct src consumption; supersedes 0010 boundary & 0011 facade | Accepted |
 | [0013](0013-coordinator-slot-format.md) | Coordinator slot-format epic — held-ID ranges (C1) + dynamic slots (C2) + Step-6 primary election (C3); supersedes the open decisions of `docs/dev/plan-step6-coord-primary.md` | Accepted |
+| [0014](0014-jev-metrics-spine.md) | JEV metrics-spine storage model — thin convention over `cdb_ts`+CMBQL, raw+materialized rollups, SV2-first ingest seam (db-combolite#3) | Accepted |
