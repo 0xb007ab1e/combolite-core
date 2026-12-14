@@ -121,6 +121,18 @@ cdb_add_test(test_ts_enum)
 cdb_add_test(test_ts_audit_unattributed_63)
 cdb_add_test(test_ts_retention_on_write_63)
 cdb_add_test(test_decimal_agg)
+
+# --- ADR-0014 M1 / ADR-0015: metrics-spine Cost engine model (cdb_metrics) ---
+cdb_add_test(test_cdb_metrics)
+# Chaos red->green (AC8): builds a dedicated -DCDB_METRICS_CHAOS=ON variant and
+# asserts test_cdb_metrics then FAILS (OFF it passes, above). Hermetic, own temp dir.
+add_test(NAME "combolite-core:test_cdb_metrics_chaos"
+  COMMAND ${CMAKE_COMMAND} -E env
+    "CDB_METRICS_SOURCE_DIR=${PROJECT_SOURCE_DIR}"
+    "bash" "${PROJECT_SOURCE_DIR}/tests/test_cdb_metrics_chaos.sh")
+set_tests_properties("combolite-core:test_cdb_metrics_chaos" PROPERTIES
+  LABELS "combolite-core" TIMEOUT 900)
+
 cdb_add_test(test_nib)
 cdb_add_test(test_table)
 cdb_add_test(test_table_cov)
