@@ -15,4 +15,10 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 echo "== check.sh: Speed-tenet performance-regression gate (#107) =="
 "$script_dir/perf_gate.sh" "$@"
 
+echo "== check.sh: ADR-0017 F0 facade opaque-boundary gate =="
+"$script_dir/../tools/check_opaque_boundary.sh"
+
+echo "== check.sh: ADR-0017 F0 facade no-engine-logic gate =="
+"$script_dir/../tools/check_no_engine_logic.sh"
+
 echo "== check.sh: all gates passed =="

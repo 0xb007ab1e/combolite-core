@@ -131,6 +131,7 @@ add_library(combolite
   src/cdb_journal.c
   src/cdb_coord.c
   src/cdb_db.c
+  src/cdb_db_facade.c
   src/cdb_slots.c
   src/cdb_nib.c
   src/cdb_codec.c

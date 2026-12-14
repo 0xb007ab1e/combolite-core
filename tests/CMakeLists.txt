@@ -337,3 +337,24 @@ add_test(NAME "combolite-core:test_perf_gate"
     "bash" "${PROJECT_SOURCE_DIR}/tests/test_perf_gate.sh")
 set_tests_properties("combolite-core:test_perf_gate" PROPERTIES
   LABELS "combolite-core" TIMEOUT 900)
+
+# --- ADR-0017 F0: public consumer-API facade skeleton ---
+# Facade tests build against ONLY the public header + the engine via the
+# combolite library (the facade .c is the single src/<->public bridge).
+cdb_add_test(test_facade_version)
+cdb_add_test(test_facade_roundtrip)
+cdb_add_test(test_facade_failclosed)
+
+# Round-trip chaos variant (red->green proof): the SAME binary run with
+# CDB_FACADE_CHAOS=1 must FAIL, proving the round-trip gate goes red. Registered
+# manually so it carries a distinct test name from the plain run above.
+add_test(NAME "combolite-core:test_facade_roundtrip_chaos" COMMAND test_facade_roundtrip)
+set_tests_properties("combolite-core:test_facade_roundtrip_chaos" PROPERTIES
+  LABELS "combolite-core"
+  ENVIRONMENT "CDB_FACADE_CHAOS=1"
+  WILL_FAIL TRUE)
+
+# Opaque-boundary + no-engine-logic gate mirrored in-process; needs the repo
+# root to read the header/impl text.
+cdb_add_test(test_facade_opaque)
+target_compile_definitions(test_facade_opaque PRIVATE CDB_FACADE_SRCDIR="${PROJECT_SOURCE_DIR}")
