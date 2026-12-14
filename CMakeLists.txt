@@ -149,6 +149,7 @@ add_library(combolite
   src/cdb_ts.c
   src/cdb_tsbits.c
   src/cdb_tsblock.c
+  src/cdb_metrics.c
   src/cdb_worker.c
   src/cdb_query.c
   src/cdb_eval.c
@@ -219,6 +220,18 @@ if(CDB_PERF_COUNTERS)
   target_compile_definitions(combolite PUBLIC CDB_PERF_COUNTERS=1)
 endif()
 message(STATUS "CDB_PERF_COUNTERS=${CDB_PERF_COUNTERS}")
+
+# Metrics-spine Cost chaos lever (ADR-0015 D11, AC8). OFF by default: the
+# shipped/default/ctest core carries ZERO chaos code (the mis-encode path lives
+# behind #ifdef CDB_METRICS_CHAOS in src/cdb_metrics.c). ON compiles the Cost
+# record path to deliberately mis-encode the DECIMAL value, so the convention +
+# exactness tests fail — the red->green proof driven by tests/test_cdb_metrics_chaos.sh.
+# PUBLIC so the test executables inherit the define. Never enable for a shipped build.
+option(CDB_METRICS_CHAOS "Mis-encode Cost samples to prove the metrics tests catch it (test-only)" OFF)
+if(CDB_METRICS_CHAOS)
+  target_compile_definitions(combolite PUBLIC CDB_METRICS_CHAOS=1)
+endif()
+message(STATUS "CDB_METRICS_CHAOS=${CDB_METRICS_CHAOS}")
 
 # The optional accelerator library, combolite_accel (spec 18.1, 18.5):
 # never part of the core, host profile only, with a CUDA backend, a Vulkan
