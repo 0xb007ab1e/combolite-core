@@ -46,6 +46,7 @@ Use the template below; number sequentially (`NNNN-kebab-title.md`). Status is o
 | [0003](0003-decimal-downsample-avg-rounding.md) | Exact DECIMAL downsample aggregation and AVG rounding | Accepted |
 | [0004](0004-reconciled-write-set-ring.md) | Reconciled-write-set ring to narrow the commit collision gate | Accepted |
 | [0005](0005-audit-residual-emit-and-serialize.md) | Audit residuals — REVISION/BATON emit sites and single-writer chain serialization | Accepted |
+| 0006 | Enclave store membership & at-rest page-encryption activation (#72, CR5 slice A) | Pending — lands with PR #89 (gorovehq admin review); the 0005→0007 gap is intentional |
 | [0007](0007-pager-page-format-evolution.md) | Pager page-format evolution — compact-AEAD, overflow extents, zoned-file commitment | Accepted |
 | [0008](0008-zoned-file-variable-page-sizes.md) | Zoned file — true per-store / variable page sizes (C1 resolution + C2 allocator + C3 per-store API) | Accepted |
 | [0009](0009-order-preserving-keys-and-collation.md) | Order-preserving keys for composite types (decimal/array/object/vector) and collation | Accepted |

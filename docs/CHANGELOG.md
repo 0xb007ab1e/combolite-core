@@ -13,6 +13,17 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Metrics-spine M1a — the `cdb_metrics` Cost engine model (ADR-0014 / ADR-0015, #121).**
+  A thin convention over the existing `cdb_ts` time-series engine + `cdb_decimal_agg` — **zero new
+  on-disk / wire / CMBQL format** — records and reads the JEV metrics-spine **Cost** group. Series
+  `g/cost/<metric>` (`tokens`, `usd`), tags `{run, repo, role}` (sorted), point payload
+  `{phase, step, value:DECIMAL}` (phase/step are payload fields, not tags, so live series = runs ×
+  metrics, not × phases × steps). `cdb_metrics_record_cost` + exact-decimal
+  `cdb_metrics_cost_sum_by_phase` (`cdb_decimal_agg`, never float) + `cdb_metrics_cost_scan`
+  drill-down; no-heap / caller-owned buffers, fail-closed. Tenant isolation is structural — the
+  `cdb_ts` store is the tenant enclave, caller-supplied (never read from a tag/payload). Internal
+  module (`src/cdb_metrics.h`); the serve ingest seam consumes it (combolite-serve M1b).
+
 - **Coordinator Step-6 primary election — ADR-0013 slice C3 (#67); coordinator-slot-format epic COMPLETE.**
   A durable `coord/primary` record (magic `\x89CDBPRI\n`, epoch, primary slot, `nslots`, CRC32C@508;
   torn/missing → BUSY to the dead timeout, `nslots` < highest-slot+1 → CDB_E_CORRUPT, nonzero reserved →
@@ -23,26 +34,6 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   primary writes it unlocked and a fallback joiner adopts a valid record's `nslots`. Tested with a
   three-process kill matrix (±baton, mid-rewrite), fail-closed decode, and a real-`flock` host-thread
   test. With C1+C2+C3 merged, the coordinator-slot-format epic (#67) is complete.
-
-- **Step-6 primary election — ADR-0013 slice C3 (#67); completes the coordinator-slot-format epic.**
-  A durable `coord/primary` record (512 B: magic `\x89CDBPRI\n`, byte order, epoch 1, primary slot,
-  `nslots`, `db_id`, session, CRC32C@508) now carries the elected primary and the established slot
-  count across process deaths. New `cdb_coord_primary_encode` / `cdb_coord_primary_decode` with
-  fail-closed verdicts — wrong magic/order/epoch/CRC ⇒ `CDB_E_CORRUPT` (torn/missing), nonzero reserved
-  ⇒ `CDB_E_MALFORMED`, `nslots < highest-slot+1` ⇒ `CDB_E_CORRUPT`; torn/missing while a live primary
-  holds the lock is re-read to the dead timeout then `CDB_E_BUSY` (D3). Lock mode: the primary holds
-  `coord/primary`'s lock for its session; a joiner adopts the record's `nslots` on BUSY, sizes fresh
-  when nobody is alive, and keeps the count on re-election. `beat_body` runs a **non-blocking rank
-  re-election** on the engine thread — rank 0 (fewest live lower-priority peers) wins at once and
-  rewrites the record with its **in-memory** `nslots` (reviewer change 1, never a torn read-back) +
-  role 2, keeping its clock; rank > 0 records an earliest next-try time and never sleeps in the call
-  path (reviewer change 2). `hold_all` takes `coord/primary` and the last close removes it; fallback
-  mode writes it unlocked (D2) and a fallback joiner adopts a valid record's count without claiming
-  primary while that slot heartbeats. `cdb_coord_primary_slot` now reports the live/adopted primary.
-  Adversarial battery: decoder fuzz (ASan+UBSan), three-process kill matrix (with/without the baton),
-  kill-mid-rewrite torn handling, host-thread real-`flock` test, and red→green levers for all five
-  negative checks. C1/C2 behavior unchanged. (`CDB_FAULTENV_MAX_FILES` 16→20, `MAX_LOCKS` 16→24 as the
-  test-support consequence of the per-coordinator `coord/primary` file + lock.)
 
 - **Dynamic coordinator slots — ADR-0013 slice C2 (#67).** The 64-slot compile-fixed coordinator
   (`CDB_COORD_MAX`) becomes dynamic up to `CDB_COORD_SLOTS_MAX` (65,534): per-slot state (peers, held
