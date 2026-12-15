@@ -827,8 +827,21 @@ cdb_status cdb_db_reclaim(cdb_db *db, uint64_t *pages_freed, uint64_t *nibblets_
 cdb_status cdb_db_scrub(cdb_db *db, uint64_t budget, int *pass_done);
 
 /* Security, enclaves, and key rotation (spec 12). */
-cdb_status cdb_db_create_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+/* Creates an enclave (an encryption domain, spec 12.8): writes a public
+ * directory record whose ID is assigned from the shared object counter
+ * (14.3.4) and committed, resolves key_ref to the enclave key, and opens it in
+ * this session. *out_enclave_id receives the new ID. key_ref is required (the
+ * key lives in the keystore, 12.3, so it is resolvable on reopen) and at most
+ * CDB_ENCLAVE_KEYREF_MAX bytes. CDB_E_SECURITY without a master key + salt;
+ * CDB_E_STATE inside a transaction (a directory record is a catalog change). */
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
 cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+/* Low-level raw encryption-domain activation (spec 12.1, 14.2.8): resolves
+ * key_ref and opens domain_id in memory, with NO catalog directory record and
+ * NO page allocation. The caller chooses the ID. For the pager/salt layer and
+ * internal callers that address domains directly, below the enclave catalog;
+ * a persistent enclave is made with cdb_db_create_enclave. */
+cdb_status cdb_db_enclave_attach(cdb_db *db, uint64_t domain_id, const char *key_ref);
 cdb_status cdb_db_rotate_master_key(cdb_db *db, const char *new_master_key_uri);
 cdb_status cdb_db_rotate_enclave_key(cdb_db *db, uint64_t enclave_id,
                                      const char *new_enclave_key_uri);

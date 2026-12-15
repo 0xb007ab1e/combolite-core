@@ -4417,7 +4417,7 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
     return s;
 }
 
-static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
 
 /* Audit #67: record one non-journaled straight-through state change on an op's
  * successful, state-mutating path. Counts only inside an open transaction
@@ -4432,59 +4432,78 @@ static inline void tx_note_nonjournaled(cdb_db *db)
         db->tx_nonjournaled_count++;
 }
 
-cdb_status cdb_db_create_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = db_create_enclave_in(db, enclave_id, key_ref);
+    r = db_create_enclave_in(db, key_ref, out_enclave_id);
     cdb_db_unlock(db);
     return r;
 }
 
-static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+/* M27 (spec 12.8, 14.3.4): an enclave is now a persistent catalog object. Its
+ * ID is assigned from the shared object counter, not by the caller; a public
+ * directory record (the key reference, rotation state, and -- from a later
+ * slice -- the encrypted root pages) is written and committed, then the enclave
+ * is opened in this session. The enclave's own catalog (its root pages, 14.3.5)
+ * is created by a later slice; this slice writes the directory half. */
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id)
 {
     unsigned i;
     int free_idx = -1;
     uint8_t raw_key[32];
+    uint64_t now_ns, new_id = 0;
+    size_t ref_len;
     cdb_status s;
 
-    if (db == NULL || enclave_id == 0)
+    if (db == NULL || key_ref == NULL || out_enclave_id == NULL)
+        return CDB_E_INVALID_ARG;
+    ref_len = strlen(key_ref);
+    if (ref_len == 0 || ref_len > CDB_ENCLAVE_KEYREF_MAX)
         return CDB_E_INVALID_ARG;
     if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
         return CDB_E_SECURITY;
 
-    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
-        if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == enclave_id)
-            return CDB_E_EXISTS;
-        if (!db->enclaves[i].in_use && free_idx == -1)
+    /* A free in-memory slot and a resolvable key are both required before the
+     * directory record is committed, so a failure persists nothing. The key
+     * must come from the keystore (12.3): a random, reference-less key could
+     * not be resolved again on reopen, so it is no longer accepted. */
+    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++)
+        if (!db->enclaves[i].in_use) {
             free_idx = (int)i;
-    }
-
+            break;
+        }
     if (free_idx == -1)
         return CDB_E_OVERFLOW;
 
-    if (key_ref != NULL) {
-        s = cdb_crypto_resolve_key(key_ref, db->is_production, db->key_provider,
-                                   db->key_provider_ctx, raw_key);
-        if (s != CDB_OK)
-            return s;
-    } else {
-        s = cdb_crypto_random_bytes_env(&db->env, raw_key, 32);
-        if (s != CDB_OK)
-            return s;
-    }
-
-    db->enclaves[free_idx].enclave_id = enclave_id;
-    db->enclaves[free_idx].key_version = 1;
-    s = enclave_set_key(db, free_idx, raw_key);
-
-    cdb_crypto_wipe(raw_key, sizeof raw_key);
-
+    s = cdb_crypto_resolve_key(key_ref, db->is_production, db->key_provider, db->key_provider_ctx,
+                               raw_key);
     if (s != CDB_OK)
         return s;
 
+    /* Commit the public directory record; the catalog assigns the ID (14.3.4).
+     * Rotation interval/overdue default to 0 (the config default, 12.4). */
+    now_ns = (uint64_t)cdb_coord_clock(&db->coord);
+    if ((s = catalog_ready(db)) != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        return s;
+    }
+    s = finish_archive_op(db, cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, 0, 0,
+                                                         now_ns, &new_id));
+    if (s != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        return s;
+    }
+
+    db->enclaves[free_idx].enclave_id = new_id;
+    db->enclaves[free_idx].key_version = 1;
+    s = enclave_set_key(db, free_idx, raw_key);
+    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    if (s != CDB_OK)
+        return s; /* record is committed; a reopen resolves the key again (12.3) */
+
     db->enclaves[free_idx].in_use = 1;
-    tx_note_nonjournaled(db); /* #67: non-journaled enclave state change */
+    *out_enclave_id = new_id;
     return CDB_OK;
 }
 
@@ -4495,6 +4514,22 @@ cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_
     cdb_status r;
     cdb_db_lock(db);
     r = db_open_enclave_in(db, enclave_id, key_ref);
+    cdb_db_unlock(db);
+    return r;
+}
+
+/* Low-level raw-domain activation: resolves key_ref and opens domain_id in
+ * memory, with NO catalog directory record and NO page allocation (unlike
+ * cdb_db_create_enclave). The caller chooses the ID. Used by the pager/salt
+ * layer, which addresses encryption domains directly, below the enclave
+ * catalog (spec 12.1, 14.2.8). Shares the in-memory open path with
+ * cdb_db_open_enclave; the distinction is that this one never consults the
+ * catalog, so it stays stable as open_enclave becomes catalog-aware. */
+cdb_status cdb_db_enclave_attach(cdb_db *db, uint64_t domain_id, const char *key_ref)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_open_enclave_in(db, domain_id, key_ref);
     cdb_db_unlock(db);
     return r;
 }

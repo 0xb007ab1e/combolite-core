@@ -76,6 +76,17 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
   subkey derivation (distinct derived subkeys per purpose), and **CR3** `unwrap_key` caller wiring
   (route the fixed-nonce-free `cdb_crypto_unwrap_key`, above, into the real open/rotate paths). Pick
   up as their own milestone with design brought to the user.
+- **M27 Slice A done; Slices B/C and a grammar fix remain (`feat_m27-enclave-directory`, 2026-12-15).**
+  Slice A landed the enclave **directory record** (a kind-3 catalog object, spec 14.3.4): ID from the
+  shared object counter, `cdb_catalog_create_enclave`/`get_enclave`, `cdb_db_create_enclave` rewired to
+  allocate + return the ID and persist the record, and `cdb_db_enclave_attach` as the raw in-memory
+  domain path. **Remaining:** **Slice B** enclave **root pages** (type 0x000A, spec 14.3.5) and wiring
+  field 19 — a genuinely new multi-page write sequence that **owes its own crash sweep** (Slice A's
+  single-commit record reuses the already-swept `create_store` `finish()` path, so it has no new
+  barrier); **Slice C** make `cdb_db_open_enclave` read the directory record (resolve the stored key
+  reference, validate) instead of trusting the caller. **F-C1c grammar follow-up:** the CMBQL
+  `CREATE ENCLAVE <id> KEY …` statement's `<id>` is now ignored (the catalog assigns it) and the proc
+  handler returns the assigned ID; update the strict-parser grammar to drop the id operand.
 - **Per-signer audit key registry (verify-on-read, deferred from #54 F5).** `cdb_audit_verify` binds
   signature verification to the **reader's** active identity key, so a chain signed by principal A is
   only verifiable by a reader holding A's public key. A durable per-signer public-key registry (map

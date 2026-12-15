@@ -964,13 +964,17 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
             st = CDB_E_INVALID_ARG;
             break;
         }
-        eid = reg_get_u64(&vm->regs[args[0]]);
+        /* M27 (spec 14.3.4): the enclave ID is assigned from the shared object
+         * counter, not by the statement. args[0] (a requested id) is ignored;
+         * the allocated ID is returned. key_ref is now required (the key must be
+         * resolvable on reopen, 12.3). */
+        (void)reg_get_u64(&vm->regs[args[0]]);
         if (vm->regs[args[1]].type != CDB_TYPE_NULL) {
             kref = reg_to_cstr(&vm->regs[args[1]], kref_buf, sizeof(kref_buf));
         }
-        st = cdb_db_create_enclave(vm->db, eid, kref);
+        st = cdb_db_create_enclave(vm->db, kref, &eid);
         if (out_val)
-            cdb_eval_make_int(out_val, (int64_t)st);
+            cdb_eval_make_int(out_val, st == CDB_OK ? (int64_t)eid : (int64_t)st);
         break;
     }
 

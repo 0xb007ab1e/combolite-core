@@ -133,7 +133,7 @@ static void test_doc_reads_decrypt(void)
 
     open_db();
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_store(&db, "p", 1, CDB_MODEL_DOCUMENT, &pool));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, pool, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, pool, "env://CDB_TEST_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool, NULL, 0, b, n, &e));
@@ -166,7 +166,7 @@ static void test_ts_reads_decrypt(void)
     d.fields[0].type = CDB_TYPE_INT;
     open_db();
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_ts_create(&db, "t", 1, CDB_TS_LATE_ACCEPT, 0, &store));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, store, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, store, "env://CDB_TEST_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_ts_series(&db, store, "s", 1, NULL, 0, &d, &s1, &created));
@@ -204,7 +204,7 @@ static void test_vec_reads_decrypt(void)
     c.model_version_len = 3;
     open_db();
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_vec_create(&db, "v", 1, &c, &store));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, store, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, store, "env://CDB_TEST_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_vec_insert(&db, store, b, cdb_value_writer_len(&w), 0, 0, &e));
@@ -228,7 +228,7 @@ static void test_link_reads_decrypt(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_store(&db, "p", 1, CDB_MODEL_DOCUMENT, &pool));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_link_define_type(&db, "cites", 5, CDB_CARD_N_M, 0, 0, &type));
     TEST_ASSERT_TRUE(cdb_link_is_store(&db, db.links.store_id));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, db.links.store_id, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, db.links.store_id, "env://CDB_TEST_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, pool, NULL, 0, b, n, &x));

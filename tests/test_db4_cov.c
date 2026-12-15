@@ -265,7 +265,7 @@ static void test_rotation_and_salt_prune(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db_a, &env, "rot", &cfg_a, &h));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_store(&db_a, "d", 1, CDB_MODEL_DOCUMENT, &s0));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db_a, 7u, "env://CDB_DB4_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db_a, 7u, "env://CDB_DB4_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db_a, CDB_DURABILITY_FULL));
     e = 0;

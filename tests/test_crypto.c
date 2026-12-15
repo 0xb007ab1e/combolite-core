@@ -446,7 +446,7 @@ static int h72_open_with_enclave(cdb_db *db, cdb_env *env, const char *name)
         h.db_id[i] = (uint8_t)(0x30 + i);
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(db, env, name, &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(db, 42, "env://CDB_H72_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(db, 42, "env://CDB_H72_ENC"));
 
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == 42) {

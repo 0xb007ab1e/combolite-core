@@ -11,6 +11,33 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ## [Unreleased]
 
+### Added
+
+- **Enclave directory records (M27 Slice A, `feat_m27-enclave-directory`).** An enclave is now a
+  persistent catalog object (spec 14.3.4): `cdb_catalog_create_enclave` writes a kind-3 record into
+  the public catalog body (key reference, current key version, rotation state; the enclave root pages
+  of field 19 arrive in Slice B), assigning the enclave's ID from the **shared object counter** so
+  stores and enclaves never collide, and `cdb_catalog_get_enclave` decodes it. `cdb_db_enclave_attach`
+  is a low-level raw encryption-domain activation (no catalog record, no page allocation) for the
+  pager/salt layer, which addresses domains directly below the enclave catalog.
+
+### Changed
+
+- **`cdb_db_create_enclave` is now catalog-backed and assigns the ID (M27 Slice A, breaking).** It no
+  longer takes a caller-chosen `enclave_id`; the signature is
+  `cdb_db_create_enclave(db, key_ref, uint64_t *out_enclave_id)`. The call persists a directory record,
+  allocates the enclave's ID from the shared counter, returns it, and opens the enclave in the session.
+  `key_ref` is now **required** (the key must be resolvable on reopen, spec 12.3). The CMBQL
+  `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and the assigned ID returned; the
+  grammar update is a tracked F-C1c follow-up.
+
+### Removed
+
+- **Generated (reference-less) enclave keys.** `cdb_db_create_enclave` no longer accepts a NULL
+  `key_ref` to mint a random in-memory-only key: a persistent enclave's key must be resolvable on
+  reopen (spec 12.3). Pager/salt-layer code that wants an ephemeral raw domain uses
+  `cdb_db_enclave_attach` with an explicit reference.
+
 ### Security
 
 - **Enclave key wrapping moved to deterministic AES Key Wrap (M27 prerequisite, `fix_crypto-aes-kw-wrap`).**
