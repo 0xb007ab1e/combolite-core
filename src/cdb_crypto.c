@@ -11,6 +11,7 @@
 #include "mbedtls/platform_util.h"
 #include "mbedtls/gcm.h"
 #include "mbedtls/chachapoly.h"
+#include "mbedtls/nist_kw.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/md.h"
 #include "mbedtls/hkdf.h"
@@ -263,83 +264,65 @@ cdb_status cdb_crypto_derive_subkey(const uint8_t base_key[CDB_CRYPTO_KEY_SIZE],
     return ret == 0 ? CDB_OK : CDB_E_CORRUPT;
 }
 
-/* Shared wrap body: validate, draw a fresh nonce from the supplied source,
- * then AEAD-encrypt the enclave key under the master key. env is NULL for the
- * legacy platform-entropy path and non-NULL for the env-routed path. */
-static cdb_status wrap_key_common(const struct cdb_env *env,
-                                  const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
-                                  const uint8_t enclave_key[CDB_CRYPTO_KEY_SIZE],
-                                  uint8_t wrapped_out[CDB_WRAPPED_KEY_SIZE])
-{
-    /*
-     * #23/F5a (sibling of #15): validate pointers BEFORE forming any pointer
-     * offset from wrapped_out. Deriving wrapped_out + 12 / + 28 on a NULL
-     * wrapped_out is undefined behaviour ("applying non-zero offset to null
-     * pointer", UBSan trap under -fno-sanitize-recover). Fail closed first,
-     * mirroring cdb_crypto_unwrap_key.
-     */
-    uint8_t *nonce;
-    uint8_t *tag;
-    uint8_t *ciphertext;
-    cdb_status s;
-
-    if (master_key == NULL || enclave_key == NULL || wrapped_out == NULL)
-        return CDB_E_INVALID_ARG;
-
-    /* Layout: nonce[12] || tag[16] || ciphertext[32]. Offsets safe now. */
-    nonce = wrapped_out;
-    tag = wrapped_out + CDB_AEAD_NONCE_SIZE;
-    ciphertext = wrapped_out + CDB_AEAD_NONCE_SIZE + CDB_AEAD_TAG_SIZE;
-
-    /* A fresh random nonce per wrap. AES-256-GCM must never reuse a (key, nonce)
-     * pair, and one master key wraps many enclave keys and re-wraps on rotation;
-     * a fixed nonce would be catastrophic reuse (CWE-323). The nonce is stored
-     * with the wrapped key so unwrap can reproduce it. */
-    s = env != NULL ? cdb_crypto_random_bytes_env(env, nonce, CDB_AEAD_NONCE_SIZE)
-                    : cdb_crypto_random_bytes(nonce, CDB_AEAD_NONCE_SIZE);
-    if (s != CDB_OK)
-        return s;
-
-    return cdb_crypto_aead_encrypt(CDB_AEAD_AES_256_GCM, master_key, nonce, NULL, 0, enclave_key,
-                                   CDB_CRYPTO_KEY_SIZE, ciphertext, tag);
-}
-
+/* Envelope key wrapping via AES Key Wrap (NIST SP 800-38F "KW", RFC 3394),
+ * deterministic and nonce-free. The 32-byte enclave key is a whole number of
+ * 64-bit semiblocks (4), so plain KW applies (no KWP/padding). The output is
+ * CDB_CRYPTO_KEY_SIZE + CDB_KW_ICV_SIZE = 40 bytes: wrapped material + ICV. No
+ * (key, nonce) pair exists, so the CWE-323 nonce-reuse class cannot arise and
+ * no RNG is consulted (the wrap is fully deterministic). */
 cdb_status cdb_crypto_wrap_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                const uint8_t enclave_key[CDB_CRYPTO_KEY_SIZE],
                                uint8_t wrapped_out[CDB_WRAPPED_KEY_SIZE])
 {
-    return wrap_key_common(NULL, master_key, enclave_key, wrapped_out);
-}
+    mbedtls_nist_kw_context ctx;
+    size_t out_len = 0;
+    int ret;
 
-cdb_status cdb_crypto_wrap_key_env(const struct cdb_env *env,
-                                   const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
-                                   const uint8_t enclave_key[CDB_CRYPTO_KEY_SIZE],
-                                   uint8_t wrapped_out[CDB_WRAPPED_KEY_SIZE])
-{
-    if (env == NULL || env->ops == NULL || env->ops->random == NULL)
-        return CDB_E_SECURITY; /* fail closed: no env RNG */
-    return wrap_key_common(env, master_key, enclave_key, wrapped_out);
+    /* Validate before touching the mbedTLS context (fail closed). */
+    if (master_key == NULL || enclave_key == NULL || wrapped_out == NULL)
+        return CDB_E_INVALID_ARG;
+
+    mbedtls_nist_kw_init(&ctx);
+    ret = mbedtls_nist_kw_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, master_key,
+                                 (unsigned)CDB_CRYPTO_KEY_SIZE * 8u, 1 /* is_wrap */);
+    if (ret == 0)
+        ret = mbedtls_nist_kw_wrap(&ctx, MBEDTLS_KW_MODE_KW, enclave_key, CDB_CRYPTO_KEY_SIZE,
+                                   wrapped_out, &out_len, CDB_WRAPPED_KEY_SIZE);
+    mbedtls_nist_kw_free(&ctx);
+
+    if (ret != 0 || out_len != CDB_WRAPPED_KEY_SIZE) {
+        /* Never leave a partial/garbage wrap behind for the caller to persist. */
+        mbedtls_platform_zeroize(wrapped_out, CDB_WRAPPED_KEY_SIZE);
+        return CDB_E_CORRUPT;
+    }
+    return CDB_OK;
 }
 
 cdb_status cdb_crypto_unwrap_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                  const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],
                                  uint8_t enclave_key_out[CDB_CRYPTO_KEY_SIZE])
 {
-    /*
-     * #15: validate pointers BEFORE forming any pointer offsets. Deriving
-     * wrapped_in + 12 / + 28 on a NULL wrapped_in is undefined behaviour
-     * ("applying non-zero offset to null pointer", UBSan). Fail closed first.
-     */
+    mbedtls_nist_kw_context ctx;
+    size_t out_len = 0;
+    int ret;
+
     if (master_key == NULL || wrapped_in == NULL || enclave_key_out == NULL)
         return CDB_E_INVALID_ARG;
 
-    /* Layout: nonce[12] || tag[16] || ciphertext[32]. Offsets safe now. */
-    const uint8_t *nonce = wrapped_in;
-    const uint8_t *tag = wrapped_in + CDB_AEAD_NONCE_SIZE;
-    const uint8_t *ciphertext = wrapped_in + CDB_AEAD_NONCE_SIZE + CDB_AEAD_TAG_SIZE;
+    mbedtls_nist_kw_init(&ctx);
+    ret = mbedtls_nist_kw_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, master_key,
+                                 (unsigned)CDB_CRYPTO_KEY_SIZE * 8u, 0 /* is_wrap == unwrap */);
+    if (ret == 0)
+        ret = mbedtls_nist_kw_unwrap(&ctx, MBEDTLS_KW_MODE_KW, wrapped_in, CDB_WRAPPED_KEY_SIZE,
+                                     enclave_key_out, &out_len, CDB_CRYPTO_KEY_SIZE);
+    mbedtls_nist_kw_free(&ctx);
 
-    return cdb_crypto_aead_decrypt(CDB_AEAD_AES_256_GCM, master_key, nonce, NULL, 0, ciphertext,
-                                   CDB_CRYPTO_KEY_SIZE, tag, enclave_key_out);
+    if (ret != 0 || out_len != CDB_CRYPTO_KEY_SIZE) {
+        /* ICV mismatch / wrong master key -> fail closed, emit no key bytes. */
+        mbedtls_platform_zeroize(enclave_key_out, CDB_CRYPTO_KEY_SIZE);
+        return CDB_E_CORRUPT;
+    }
+    return CDB_OK;
 }
 
 /* Parses 32 bytes from either a 64-hex-character string or raw bytes. */

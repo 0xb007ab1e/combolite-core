@@ -200,20 +200,6 @@ static void test_identity_sign_env_fail_closed(void)
     TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_identity_sign_env(NULL, &id, msg, strlen(msg), sig));
 }
 
-/* AC1: envelope key wrapping draws its nonce from the env hook and round-trips. */
-static void test_wrap_key_env_uses_hook(void)
-{
-    uint8_t mk[32], ek[32], wrapped[CDB_WRAPPED_KEY_SIZE], out[32];
-    memset(mk, 0x11, sizeof mk);
-    memset(ek, 0x22, sizeof ek);
-    rng_calls = 0;
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_wrap_key_env(&wrapped_env, mk, ek, wrapped));
-    TEST_ASSERT_TRUE(rng_calls >= 1);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_unwrap_key(mk, wrapped, out));
-    TEST_ASSERT_EQUAL_MEMORY(ek, out, 32);
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_crypto_wrap_key_env(NULL, mk, ek, wrapped));
-}
-
 /* AC1 (core path): a signed commit under CDB_SIGN_EVERY_REVISION routes the
  * signature's randomness through the environment RNG. Pre-fix the commit signer
  * opened /dev/urandom, so this counter stayed 0. */
@@ -265,7 +251,6 @@ int main(void)
     RUN_TEST(test_identity_generate_env_no_hook_fail_closed);
     RUN_TEST(test_identity_sign_env_uses_hook);
     RUN_TEST(test_identity_sign_env_fail_closed);
-    RUN_TEST(test_wrap_key_env_uses_hook);
     RUN_TEST(test_db_signed_commit_routes_rng);
     RUN_TEST(test_db_unsigned_commit_no_rng);
     return UNITY_END();

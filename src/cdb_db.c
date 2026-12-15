@@ -4361,11 +4361,11 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
 }
 
 /* CR3 (audit #72): the in-core keystore read counterpart to
- * cdb_crypto_wrap_key_env. Unwraps a persisted nonce||tag||ciphertext wrapped
- * enclave key under master_key via AES-256-GCM auth_decrypt, into a transient
- * buffer. Fails closed: any auth/tag failure -> CDB_E_SECURITY with NO key
- * bytes written to enclave_key_out (no partial/garbage key), and the transient
- * is zeroized on every path. */
+ * cdb_crypto_wrap_key. Unwraps a persisted AES Key Wrap blob (wrapped material
+ * || ICV, SP 800-38F) under master_key into a transient buffer. Fails closed:
+ * any ICV/auth failure -> CDB_E_SECURITY with NO key bytes written to
+ * enclave_key_out (no partial/garbage key), and the transient is zeroized on
+ * every path. */
 cdb_status db_enclave_unwrap_stored_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                         const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],
                                         uint8_t enclave_key_out[CDB_CRYPTO_KEY_SIZE])
@@ -4575,13 +4575,13 @@ static cdb_status db_rotate_master_key_in(cdb_db *db, const char *new_master_key
     /* Verify re-wrapping for all active enclaves under the new master key, and
      * (CR3, audit #72) read it straight back with the in-core keystore unwrap
      * caller. The wrap+unwrap round-trip is the keystore read-path counterpart
-     * to cdb_crypto_wrap_key_env: if a wrapped enclave key does not unwrap to
+     * to cdb_crypto_wrap_key: if a wrapped enclave key does not unwrap to
      * the original under new_mk, rotation fails closed (CDB_E_SECURITY) BEFORE
      * new_mk is committed, so a persisted key can never become unreadable. */
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use) {
             uint8_t back[32];
-            s = cdb_crypto_wrap_key_env(&db->env, new_mk, db->enclaves[i].enclave_key, wrapped);
+            s = cdb_crypto_wrap_key(new_mk, db->enclaves[i].enclave_key, wrapped);
             if (s == CDB_OK)
                 s = db_enclave_unwrap_stored_key(new_mk, wrapped, back);
             if (s == CDB_OK && !ct_bytes_equal(back, db->enclaves[i].enclave_key, 32))

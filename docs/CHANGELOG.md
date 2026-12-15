@@ -11,6 +11,23 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ## [Unreleased]
 
+### Security
+
+- **Enclave key wrapping moved to deterministic AES Key Wrap (M27 prerequisite, `fix_crypto-aes-kw-wrap`).**
+  `cdb_crypto_wrap_key` now wraps the 32-byte enclave/domain key under the master key with **AES Key
+  Wrap** (NIST SP 800-38F "KW", RFC 3394) via mbedTLS `nist_kw`, replacing the random-nonce AES-256-GCM
+  envelope. The wrap is **nonce-free and deterministic**, so the CWE-323 nonce-reuse class is now
+  structurally impossible (there is no nonce to reuse — the earlier fixed-nonce bug was
+  GHSA-2xx7-85rc-w3q8). `CDB_WRAPPED_KEY_SIZE` changes from 60 (nonce ∥ tag ∥ ciphertext) to **40**
+  (wrapped material ∥ 8-byte ICV); safe because no wrapped key is persisted before M27. Unwrap verifies
+  the ICV and fails closed (no key bytes emitted) on mismatch. Held to an **RFC 3394 §4.6 known-answer
+  test** and a determinism test, both proven red against the pre-change wrap. See ADR-0019. (M27)
+
+### Removed
+
+- **`cdb_crypto_wrap_key_env`** — AES Key Wrap is deterministic and consumes no RNG, so the
+  environment-RNG wrap variant is gone; callers use `cdb_crypto_wrap_key` directly (ADR-0019).
+
 ### Added
 
 - **Public consumer facade F1 — CMBQL query submission + streaming row iteration (ADR-0018, #122).**

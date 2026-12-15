@@ -219,7 +219,7 @@ int main(void)
 2. **Transaction ID Block Allocation Ceiling**: A single process is currently capped at 21 held ID blocks (21,504 new records) across open stores prior to transaction commit / catalog reconciliation (`CDB_E_OUT_OF_BUDGET`).
 3. **Graph Refresh Walk Scalability**: For large vector collections (>15,000 vectors), CPU-bound reachability index walks in `check_entry` scale quadratically without hardware acceleration.
 
-> The key-wrap nonce issue previously listed here is **resolved**: `cdb_crypto_wrap_key` now draws a fresh random AES-GCM nonce per wrap and stores it in the wrapped-key blob (`CDB_WRAPPED_KEY_SIZE` = nonce ∥ tag ∥ ciphertext), so one master key never reuses a `(key, nonce)` pair (advisory GHSA-2xx7-85rc-w3q8, CWE-323).
+> The key-wrap nonce issue previously listed here is **resolved**: `cdb_crypto_wrap_key` uses **deterministic AES Key Wrap** (NIST SP 800-38F "KW", RFC 3394, via mbedTLS `nist_kw`), which is nonce-free — there is no `(key, nonce)` pair to reuse (advisory GHSA-2xx7-85rc-w3q8, CWE-323). `CDB_WRAPPED_KEY_SIZE` is 40 (wrapped material ∥ 8-byte ICV). This superseded the interim random-nonce AES-GCM wrap before M27 persists wrapped keys (ADR-0019).
 
 ---
 
@@ -230,7 +230,7 @@ int main(void)
 - Implement catalog-level procedures, principals, and access grants (M32).
 - Optimize graph refresh walks via batched index seeks.
 - Add ARM64 NEON and CRC32 assembly optimizations to hardware acceleration path.
-- Optional: evaluate deterministic AES Key Wrap (RFC 3394 / NIST SP 800-38F) for the key-wrap path as defence-in-depth before M27 persists wrapped keys on disk (the current random-nonce AES-GCM wrap is correct; this would remove reliance on nonce randomness entirely).
+- ~~Optional: evaluate deterministic AES Key Wrap (RFC 3394 / NIST SP 800-38F) for the key-wrap path before M27.~~ **Done (ADR-0019):** AES Key Wrap adopted; the key-wrap path no longer relies on nonce randomness.
 
 ---
 

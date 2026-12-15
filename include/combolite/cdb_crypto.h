@@ -149,24 +149,24 @@ cdb_status cdb_crypto_derive_subkey(const uint8_t base_key[CDB_CRYPTO_KEY_SIZE],
                                     cdb_subkey_purpose purpose, const uint8_t *salt,
                                     uint8_t subkey_out[CDB_CRYPTO_KEY_SIZE]);
 
+/* The AES Key Wrap integrity check value: one 64-bit semiblock (SP 800-38F). */
+#define CDB_KW_ICV_SIZE 8u
+
 /* Key wrapping for envelope encryption (spec 12.2):
- * Wraps a 32-byte enclave key using the 32-byte master key into a 60-byte wrapped buffer
- * (12-byte random nonce + 16-byte tag + 32-byte ciphertext). A fresh random nonce is stored
- * per wrap because one master key wraps many enclave keys and re-wraps them on rotation;
- * a fixed nonce would reuse the AES-256-GCM (key, nonce) pair (CWE-323). */
-#define CDB_WRAPPED_KEY_SIZE (CDB_AEAD_NONCE_SIZE + CDB_AEAD_TAG_SIZE + CDB_CRYPTO_KEY_SIZE)
+ * Wraps a 32-byte enclave key under the 32-byte master key into a 40-byte wrapped
+ * buffer using AES Key Wrap (NIST SP 800-38F "KW", RFC 3394) via mbedTLS nist_kw.
+ * The wrap is DETERMINISTIC and NONCE-FREE: the 40-byte output is 32 bytes of
+ * wrapped key material + an 8-byte integrity check value, with no nonce or
+ * separate tag. Because no (key, nonce) pair exists, one master key can wrap
+ * arbitrarily many enclave keys and re-wrap them on rotation with no reliance on
+ * nonce randomness or uniqueness (the CWE-323 reuse class is structurally
+ * impossible here, unlike an AEAD envelope). Unwrap verifies the ICV and fails
+ * closed (CDB_E_CORRUPT) on any mismatch, emitting no key bytes. */
+#define CDB_WRAPPED_KEY_SIZE (CDB_CRYPTO_KEY_SIZE + CDB_KW_ICV_SIZE)
 
 cdb_status cdb_crypto_wrap_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                const uint8_t enclave_key[CDB_CRYPTO_KEY_SIZE],
                                uint8_t wrapped_out[CDB_WRAPPED_KEY_SIZE]);
-
-/* As cdb_crypto_wrap_key, but the per-wrap random nonce is drawn through the
- * environment's RNG hook (fail-closed, no platform fallback). Engine code with
- * a cdb_env uses this form. */
-cdb_status cdb_crypto_wrap_key_env(const struct cdb_env *env,
-                                   const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
-                                   const uint8_t enclave_key[CDB_CRYPTO_KEY_SIZE],
-                                   uint8_t wrapped_out[CDB_WRAPPED_KEY_SIZE]);
 
 cdb_status cdb_crypto_unwrap_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                  const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],

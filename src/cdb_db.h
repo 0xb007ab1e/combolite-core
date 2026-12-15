@@ -834,10 +834,10 @@ cdb_status cdb_db_rotate_enclave_key(cdb_db *db, uint64_t enclave_id,
                                      const char *new_enclave_key_uri);
 cdb_status cdb_db_check_key_rotation(cdb_db *db);
 
-/* Read counterpart to cdb_crypto_wrap_key_env (audit #72, CR3): unwraps a
- * stored nonce||tag||ciphertext wrapped enclave key under master_key. Fails
- * closed (CDB_E_SECURITY) on any auth/tag failure and writes no key bytes to
- * enclave_key_out on failure. Internal (not part of the public ABI); exposed
+/* Read counterpart to cdb_crypto_wrap_key (audit #72, CR3): unwraps a stored
+ * AES Key Wrap blob (wrapped material || ICV, SP 800-38F) under master_key.
+ * Fails closed (CDB_E_SECURITY) on any ICV/auth failure and writes no key bytes
+ * to enclave_key_out on failure. Internal (not part of the public ABI); exposed
  * here so the keystore read path and its red->green tests can reach it. */
 cdb_status db_enclave_unwrap_stored_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                         const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],
