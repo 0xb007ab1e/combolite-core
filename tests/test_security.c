@@ -254,7 +254,7 @@ static void test_enclave_create_and_roundtrip(void)
     }
 
     /* Open the enclave with its key */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
 
     /* Now reading page succeeds and is decrypted */
     {
@@ -314,7 +314,7 @@ static void test_enclave_root_pages(void)
 
     /* The root pages persist across a reopen (read after reopening the enclave). */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, NULL));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
     TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
@@ -359,7 +359,7 @@ static void enc_create_check(void)
     TEST_ASSERT_TRUE(s == CDB_OK || s == CDB_E_NOT_FOUND);
     if (s == CDB_OK) {
         TEST_ASSERT_TRUE(rec.root_primary != 0 && rec.root_mirror != 0);
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 1u, "env://CDB_TEST_ENC"));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 1u));
         TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, 1u, &root));
         TEST_ASSERT_EQUAL_UINT64(1u, root.domain_id);
     }
@@ -403,6 +403,34 @@ static void test_enclave_create_crash_sweep(void)
         }
     }
     TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
+/* M27 Slice C: cdb_db_open_enclave opens from the directory record (spec 14.3.4,
+ * 14.3.5). The caller gives only the ID; the record's stored key reference is
+ * resolved (no caller reference), and the derived key is authenticated against a
+ * root page. An ID that is not an enclave is refused. */
+static void test_enclave_open_from_record(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_root root;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, NULL));
+    /* An ID that is not an enclave is refused before any key work (14.3.4). */
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_db_open_enclave(&db, 999u));
+    /* No caller key reference: the record's stored reference is resolved, and a
+     * root page authenticates the derived key (14.3.5). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    /* Idempotent: re-opening an already-open enclave succeeds. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
 /* ------------------------------------------------------------ Key Rotation */
@@ -672,7 +700,7 @@ static void test_salt_needs_entropy_and_master_key(void)
     /* 42 is an arbitrary nonzero id so open reaches the salt check (not the
      * id==0 guard); both fail CDB_E_SECURITY because there is no master key. */
     TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, 42));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -1181,6 +1209,7 @@ int main(void)
     RUN_TEST(test_enclave_create_and_roundtrip);
     RUN_TEST(test_enclave_root_pages);
     RUN_TEST(test_enclave_create_crash_sweep);
+    RUN_TEST(test_enclave_open_from_record);
     RUN_TEST(test_master_key_rotation);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);

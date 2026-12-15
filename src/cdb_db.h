@@ -835,7 +835,15 @@ cdb_status cdb_db_scrub(cdb_db *db, uint64_t budget, int *pass_done);
  * CDB_ENCLAVE_KEYREF_MAX bytes. CDB_E_SECURITY without a master key + salt;
  * CDB_E_STATE inside a transaction (a directory record is a catalog change). */
 cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
-cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+/* Opens an existing enclave from its directory record (spec 14.3.4, 14.3.5): the
+ * record is the source of truth, so the caller supplies only the ID. The record's
+ * current-version key reference is resolved (never a caller-supplied one), the
+ * domain is opened, and the key is authenticated by reading a root page. A key
+ * that does not authenticate the root page is the wrong key: the open fails
+ * CDB_E_SECURITY and nothing is cached. CDB_E_NOT_FOUND for an ID that is not an
+ * enclave or that names a dropped one; CDB_E_SECURITY without a master key + salt.
+ * The raw, catalog-free domain path is cdb_db_enclave_attach. */
+cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id);
 /* Low-level raw encryption-domain activation (spec 12.1, 14.2.8): resolves
  * key_ref and opens domain_id in memory, with NO catalog directory record and
  * NO page allocation. The caller chooses the ID. For the pager/salt layer and

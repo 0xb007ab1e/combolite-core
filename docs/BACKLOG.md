@@ -76,22 +76,26 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
   subkey derivation (distinct derived subkeys per purpose), and **CR3** `unwrap_key` caller wiring
   (route the fixed-nonce-free `cdb_crypto_unwrap_key`, above, into the real open/rotate paths). Pick
   up as their own milestone with design brought to the user.
-- **M27 Slices A+B done; Slice C and a grammar fix remain (`feat_m27-enclave-directory`, 2026-12-15).**
-  Slice A landed the enclave **directory record** (a kind-3 catalog object, spec 14.3.4): ID from the
-  shared object counter, `cdb_catalog_create_enclave`/`get_enclave`, `cdb_db_create_enclave` rewired to
-  allocate + return the ID and persist the record, and `cdb_db_enclave_attach` as the raw in-memory
-  domain path. Slice B landed the **enclave root pages** (type 0x000A, spec 14.3.5): `create_enclave`
-  now peeks the shared ID, opens the domain in memory, writes the two 128-byte root pages encrypted
-  under the enclave page subkey (all seven catalog roots 0 for the empty M27 enclave), and names them
-  in the record's field 19 — root pages and record land in **one archive commit**, with the in-memory
-  slot cleared on failure. `cdb_db_enclave_root_read` follows field 19 with a primary→mirror fall-back
-  and validates magic/version/domain. Its genuinely-new multi-page write sequence is held to a
-  **dedicated crash sweep** (`test_enclave_create_crash_sweep`, 84 crash points × 6 modes/tears,
-  all-or-nothing recovery, REORDER included). **Remaining:** **Slice C** make `cdb_db_open_enclave`
-  read the directory record (resolve the stored key reference, validate) instead of trusting the
-  caller. **F-C1c grammar follow-up:** the CMBQL `CREATE ENCLAVE <id> KEY …` statement's `<id>` is now
-  ignored (the catalog assigns it) and the proc handler returns the assigned ID; update the
-  strict-parser grammar to drop the id operand.
+- **M27 Slices A+B+C done; wrapped keys and a grammar fix remain (`feat_m27-enclave-directory`,
+  2026-12-15).** Slice A landed the enclave **directory record** (a kind-3 catalog object, spec 14.3.4):
+  ID from the shared object counter, `cdb_catalog_create_enclave`/`get_enclave`, `cdb_db_create_enclave`
+  rewired to allocate + return the ID and persist the record, and `cdb_db_enclave_attach` as the raw
+  in-memory domain path. Slice B landed the **enclave root pages** (type 0x000A, spec 14.3.5):
+  `create_enclave` peeks the shared ID, opens the domain in memory, writes the two 128-byte root pages
+  encrypted under the enclave page subkey (all seven catalog roots 0 for the empty M27 enclave), and
+  names them in the record's field 19 — root pages and record land in **one archive commit**, with the
+  in-memory slot cleared on failure. `cdb_db_enclave_root_read` follows field 19 with a primary→mirror
+  fall-back and validates magic/version/domain; held to a **dedicated crash sweep**
+  (`test_enclave_create_crash_sweep`, 84 crash points × 6 modes/tears, all-or-nothing, REORDER
+  included). Slice C made `cdb_db_open_enclave(db, enclave_id)` **catalog-backed (breaking: drops
+  `key_ref`)**: it reads the record, resolves the stored current-version reference, opens the domain,
+  and **authenticates** the key against a root page (wrong key → `CDB_E_SECURITY`, nothing cached); a
+  non-enclave or dropped ID is `CDB_E_NOT_FOUND`. Callers that opened a raw attach-domain by a second
+  handle moved to `cdb_db_enclave_attach`. **Remaining:** **wrapped enclave keys** — resolve + unwrap
+  the record's reference against the external keystore (AES-KW from `fix_crypto-aes-kw-wrap`) rather
+  than resolving a bare provider URI; **F-C1c grammar follow-up:** the CMBQL `CREATE ENCLAVE <id> KEY …`
+  `<id>` and `OPEN ENCLAVE <id> KEY …` `KEY` operands are now ignored (the catalog assigns/stores them)
+  — drop both from the strict-parser grammar.
 - **Per-signer audit key registry (verify-on-read, deferred from #54 F5).** `cdb_audit_verify` binds
   signature verification to the **reader's** active identity key, so a chain signed by principal A is
   only verifiable by a reader holding A's public key. A durable per-signer public-key registry (map

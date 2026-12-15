@@ -980,17 +980,15 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
 
     case CDB_MUT_OPEN_ENCLAVE: {
         uint64_t eid = 0;
-        char kref_buf[256];
-        const char *kref = NULL;
         if (argc < 2) {
             st = CDB_E_INVALID_ARG;
             break;
         }
+        /* The enclave opens from its directory record (14.3.4): the statement's
+         * KEY reference (args[1]) is no longer consulted -- the record's stored
+         * reference is resolved. The grammar drop is a tracked F-C1c follow-up. */
         eid = reg_get_u64(&vm->regs[args[0]]);
-        if (vm->regs[args[1]].type != CDB_TYPE_NULL) {
-            kref = reg_to_cstr(&vm->regs[args[1]], kref_buf, sizeof(kref_buf));
-        }
-        st = cdb_db_open_enclave(vm->db, eid, kref);
+        st = cdb_db_open_enclave(vm->db, eid);
         if (out_val)
             cdb_eval_make_int(out_val, (int64_t)st);
         break;

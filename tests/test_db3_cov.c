@@ -439,9 +439,9 @@ static void test_crypto_branches(void)
         while (!done);
     }
     /* opening an enclave id that has no pages yet simply records the key. */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 99u, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 99u, "env://CDB_DB3_ENC"));
     /* a bad key reference for an open is reported. */
-    TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 77u, "env://CDB_DB3_NOSUCH"));
+    TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 77u, "env://CDB_DB3_NOSUCH"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 

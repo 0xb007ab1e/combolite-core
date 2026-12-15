@@ -393,7 +393,7 @@ static void test_each_opsite_increments_only_on_success_in_tx(void)
 
     /* 7. open_enclave (re-opens the existing enclave; mutates its in-memory state) */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_savepoint(&db, &m));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 9001, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 9001, "env://CDB_TEST_ENC"));
     TEST_ASSERT_EQUAL_UINT32(7u, db.tx_nonjournaled_count);
     TEST_ASSERT_EQUAL_INT(CDB_E_STATE, cdb_tx_rollback_to(&db, &m));
 

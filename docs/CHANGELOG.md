@@ -40,6 +40,16 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   `key_ref` is now **required** (the key must be resolvable on reopen, spec 12.3). The CMBQL
   `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and the assigned ID returned; the
   grammar update is a tracked F-C1c follow-up.
+- **`cdb_db_open_enclave` opens from the directory record and drops `key_ref` (M27 Slice C, breaking).**
+  The signature is now `cdb_db_open_enclave(db, enclave_id)`: the directory record is the source of
+  truth, so the caller supplies only the ID. Open resolves the record's **stored** current-version key
+  reference (never a caller-supplied one), opens the domain, and **authenticates** the derived key by
+  reading a root page — a key that does not authenticate it is the wrong key, so the open fails
+  `CDB_E_SECURITY` and caches nothing (spec 14.3.5). `CDB_E_NOT_FOUND` for an ID that is not an enclave
+  or names a dropped one. The low-level, catalog-free raw-domain path stays `cdb_db_enclave_attach(db,
+  domain_id, key_ref)`; callers that opened a raw attach-domain by a second handle now use it. The CMBQL
+  `OPEN ENCLAVE <id> KEY …` statement's `KEY` clause is now ignored (the record's reference is resolved);
+  the grammar drop joins the F-C1c follow-up.
 
 ### Removed
 

@@ -4644,14 +4644,81 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
 }
 
 static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id);
 
-cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = db_open_enclave_in(db, enclave_id, key_ref);
+    r = db_open_enclave_catalog_in(db, enclave_id);
     cdb_db_unlock(db);
     return r;
+}
+
+/* Catalog-backed open (spec 14.3.4, 14.3.5): the directory record names the
+ * enclave and holds the current-version key reference, so the caller supplies
+ * only the ID. The record's reference is resolved (never a caller's), the domain
+ * is opened, and the key is authenticated against a root page; a key that does
+ * not authenticate it is the wrong key -- the open fails CDB_E_SECURITY and
+ * caches nothing (14.3.5). Shares the raw in-memory activation with
+ * cdb_db_enclave_attach but, unlike it, consults the catalog. */
+static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
+{
+    cdb_enclave_info rec;
+    cdb_enclave_root root;
+    unsigned i;
+    int idx = -1;
+    uint8_t raw_key[32];
+    cdb_status s;
+
+    if (db == NULL || enclave_id == 0)
+        return CDB_E_INVALID_ARG;
+    if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
+        return CDB_E_SECURITY;
+    if (!db->has_catalog)
+        return CDB_E_STATE;
+
+    s = cdb_catalog_get_enclave(&db->catalog, enclave_id, &rec);
+    if (s != CDB_OK)
+        return s; /* CDB_E_NOT_FOUND: the ID is not an enclave */
+    if (rec.flags & CDB_ENCLAVE_DROPPED)
+        return CDB_E_NOT_FOUND; /* a dropped enclave is logically absent */
+
+    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
+        if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == enclave_id)
+            return CDB_OK; /* already open (and already authenticated) */
+        if (!db->enclaves[i].in_use && idx == -1)
+            idx = (int)i;
+    }
+    if (idx == -1)
+        return CDB_E_OVERFLOW;
+
+    /* Fetch and derive the key the record names (14.3.4, 12.3). */
+    s = cdb_crypto_resolve_key(rec.key_ref, db->is_production, db->key_provider,
+                               db->key_provider_ctx, raw_key);
+    if (s != CDB_OK)
+        return s;
+    db->enclaves[idx].enclave_id = enclave_id;
+    db->enclaves[idx].key_version = rec.cur_version;
+    s = enclave_set_key(db, idx, raw_key);
+    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+        return s;
+    }
+    db->enclaves[idx].in_use = 1;
+
+    /* Authenticate: a correct key decrypts and verifies a root page. A wrong key
+     * fails the page's AEAD tag, so discard the slot and fail closed (14.3.5). */
+    s = db_enclave_root_read_in(db, enclave_id, &root);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+        return CDB_E_SECURITY;
+    }
+    /* #67: opening mutates non-journaled in-memory enclave state a savepoint
+     * rollback cannot undo, so it is a counted site (as the raw path is). */
+    tx_note_nonjournaled(db);
+    return CDB_OK;
 }
 
 /* Low-level raw-domain activation: resolves key_ref and opens domain_id in
