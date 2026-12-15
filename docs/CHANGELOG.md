@@ -13,6 +13,21 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Public consumer facade F1 — CMBQL query submission + streaming row iteration (ADR-0018, #122).**
+  Additive over the F0 skeleton (ADR-0017): the opaque public ABI (`<combolite/cdb_db.h>`) gains an
+  opaque `cdb_query` handle and `cdb_conn_query` (compile the CMBQL text against the connection's
+  catalog — **compiled, never string-built**; a malformed query returns a typed, bounded
+  `cdb_query_error` and never executes), `cdb_query_bind` (bind a public `cdb_value` as a **typed
+  parameter**, never interpolated into text), `cdb_query_next` (caller-driven **streaming** — one row
+  at a time, no full-result buffer), and `cdb_query_column` / `cdb_query_column_count` (typed public
+  `cdb_value` columns). No internal engine row/cursor/compile/parameter type crosses the ABI;
+  guarded double-close (no use-after-free); fail-closed DoS bounds on query text, wire, parameters,
+  and concurrent queries. The facade stays a thin heap-backed pass-through driving
+  `cdb_compile_query` + `cdb_exec_open`/`next`/`close` (core unmodified); the boundary gates are
+  **strengthened** (a precise no-engine-logic allow-list + an extended opaque forbidden set) and
+  chaos-validated (`CDB_FACADE_QUERY_CHAOS`, `CDB_FACADE_QUERY_OPEN_FAIL`). ABI bumped `0.1.0` →
+  `0.2.0` (additive within major 0). Proposed — public ABI contract pending human review.
+
 - **Metrics-spine M1a — the `cdb_metrics` Cost engine model (ADR-0014 / ADR-0015, #121).**
   A thin convention over the existing `cdb_ts` time-series engine + `cdb_decimal_agg` — **zero new
   on-disk / wire / CMBQL format** — records and reads the JEV metrics-spine **Cost** group. Series

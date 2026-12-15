@@ -100,12 +100,39 @@ and [`FAQ.md`](docs/FAQ.md) for answers on the build, data models, CMBQL, and cr
 
 All public database interfaces are declared in `<combolite/combolite.h>`.
 
-> **Public consumer facade (ADR-0016 / ADR-0017, F0).** External applications that embed
-> combolite through a **stable, versioned** surface — rather than reaching into `src/` —
-> use `<combolite/cdb_db.h>`: an opaque `cdb_conn` handle with `cdb_conn_open`/`close`,
+> **Public consumer facade (ADR-0016 / ADR-0017 / ADR-0018, F0–F1).** External applications
+> that embed combolite through a **stable, versioned** surface — rather than reaching into
+> `src/` — use `<combolite/cdb_db.h>`: an opaque `cdb_conn` handle with `cdb_conn_open`/`close`,
 > transactions (`cdb_conn_tx_begin`/`commit`/`abort`), and `CDB_ABI_VERSION` + the runtime
-> `cdb_abi_version()` query. In-tree siblings keep direct-`src/` consumption (ADR-0012). F0
-> is the open/close/txn + versioning skeleton; **CMBQL submit + row iteration land in F1**.
+> `cdb_abi_version()` query. In-tree siblings keep direct-`src/` consumption (ADR-0012).
+> **F1 (ADR-0018)** adds CMBQL **query submission + streaming row iteration** over the same
+> opacity: `cdb_conn_query` compiles the query text (compiled, never string-built — a
+> malformed query is rejected typed and never executes), `cdb_query_bind` binds typed
+> parameters (user data as parameters, never interpolated into text), `cdb_query_next` streams
+> one row at a time (no full-result buffer), and `cdb_query_column`/`cdb_query_column_count`
+> expose typed, public `cdb_value` columns — no internal engine type crosses the ABI.
+>
+> ```c
+> #include <combolite/cdb_db.h>
+> /* ... cdb_conn *c opened via cdb_conn_open ... */
+> cdb_query *q = NULL;
+> cdb_query_error err;
+> const char *sql = "SELECT title FROM Scan(\"books\") WHERE id == $0";
+> if (cdb_conn_query(c, sql, strlen(sql), &q, &err) == CDB_OK) {
+>     cdb_value id = {0};
+>     id.type = CDB_TYPE_INT;  id.tag = CDB_TAG_INT;  id.as.i64 = 1342; /* bound, not interpolated */
+>     cdb_query_bind(q, 0, NULL, 0, &id);
+>     int has = 0;
+>     while (cdb_query_next(q, &has) == CDB_OK && has) {
+>         cdb_value_type kind;  const void *data;  size_t len;
+>         if (cdb_query_column(q, 0, &kind, &data, &len) == CDB_OK && kind == CDB_TYPE_STRING)
+>             fwrite(data, 1, len, stdout);  /* borrow valid until the next advance/close */
+>     }
+>     cdb_query_close(q);
+> }
+> ```
+>
+> F0 is the open/close/txn + versioning skeleton (ABI `0.1.0`); F1 is additive (ABI `0.2.0`).
 
 ### Minimal Lifecycle Example
 

@@ -79,6 +79,14 @@ static void test_public_header_no_internal_names(void)
     assert_absent(h, "cdb_pager_config", "public header names cdb_pager_config");
     assert_absent(h, "cdb_db_struct_size", "public header names cdb_db_struct_size");
 
+    /* F1 (ADR-0018): the query surface must not name the internal row/cursor/
+     * compile/param types it wraps. */
+    assert_absent(h, "cdb_exec_row", "public header names cdb_exec_row");
+    assert_absent(h, "cdb_exec_cursor", "public header names cdb_exec_cursor");
+    assert_absent(h, "cdb_exec_field", "public header names cdb_exec_field");
+    assert_absent(h, "cdb_compile_error", "public header names cdb_compile_error");
+    assert_absent(h, "cdb_eval_param", "public header names cdb_eval_param");
+
     free(h);
 }
 
@@ -100,11 +108,19 @@ static void test_public_header_includes_only_public(void)
 static void test_facade_calls_only_engine_entrypoints(void)
 {
     char *s = slurp("src/cdb_db_facade.c");
+    /* F1 (ADR-0018): the blanket cdb_exec_/cdb_compile/cdb_eval_ bans are replaced
+     * by an allow-list of the query primitives; every real engine operation stays
+     * forbidden. Mirrors tools/check_no_engine_logic.sh. */
     static const char *const forbidden[] = {
-        "cdb_db_query",        "cdb_exec_",         "cdb_compile",     "cdb_eval_",
-        "cdb_db_create_store", "cdb_db_add_schema", "cdb_db_blob_",    "cdb_open_enclave",
-        "cdb_db_open_enclave", "cdb_db_rotate_",    "cdb_db_trigger_", "cdb_db_crdt_",
-        "cdb_db_reconcile",    "cdb_db_compact",    "cdb_db_scrub",    "cdb_tx_put",
+        "cdb_db_query",           "cdb_eval_expr",       "cdb_eval_predicate",
+        "cdb_eval_compare",       "cdb_eval_resolve",    "cdb_eval_ctx_",
+        "cdb_eval_make_",         "cdb_eval_is_",        "cdb_exec_set_mock_scan",
+        "cdb_exec_row_get_field", "cdb_exec_row_copy",   "cdb_compile_proc",
+        "cdb_table_create",       "cdb_table_insert",    "cdb_table_column",
+        "cdb_db_create_store",    "cdb_db_add_schema",   "cdb_db_blob_",
+        "cdb_open_enclave",       "cdb_db_open_enclave", "cdb_db_rotate_",
+        "cdb_db_trigger_",        "cdb_db_crdt_",        "cdb_db_reconcile",
+        "cdb_db_compact",         "cdb_db_scrub",        "cdb_tx_put",
     };
     size_t i;
     for (i = 0; i < sizeof forbidden / sizeof forbidden[0]; i++) {
@@ -117,12 +133,17 @@ static void test_facade_calls_only_engine_entrypoints(void)
             TEST_FAIL_MESSAGE(msg);
         }
     }
-    /* Positive: it DOES drive the allowed engine entry points. */
+    /* Positive: it DOES drive the allowed engine entry points, F0 + the F1
+     * compiled-query primitives. */
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_db_open"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_db_close"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_tx_begin"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_tx_commit"));
     TEST_ASSERT_NOT_NULL(strstr(s, "cdb_tx_abort"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_compile_query"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_open"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_next"));
+    TEST_ASSERT_NOT_NULL(strstr(s, "cdb_exec_close"));
     free(s);
 }
 
