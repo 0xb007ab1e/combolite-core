@@ -2744,6 +2744,20 @@ static cdb_status proc_expect(proc_compiler *pc, cdb_token_kind kind, const char
     return CDB_OK;
 }
 
+/* Set the compile error at the current input position (the next token if one is
+ * present, else the lexer cursor). Used when a required operand is absent so a
+ * handler can fail closed with a located, human-readable message (F-C1c). */
+static void proc_set_err(proc_compiler *pc, const char *msg)
+{
+    if (!pc->err)
+        return;
+    cdb_token tok;
+    int have = (cdb_lexer_peek(&pc->lex, &tok) == CDB_OK);
+    pc->err->line = have ? tok.line : pc->lex.line;
+    pc->err->col = have ? tok.col : pc->lex.col;
+    snprintf(pc->err->msg, sizeof(pc->err->msg), "%s", msg);
+}
+
 static int proc_match_str(proc_compiler *pc, const char *s)
 {
     cdb_token tok;
@@ -2836,6 +2850,29 @@ static cdb_status proc_parse_arg(proc_compiler *pc, cdb_proc_writer *pw, uint8_t
         }
     }
     return proc_parse_val_to_reg(pc, pw, dst_reg);
+}
+
+/* Required-operand wrappers (F-C1c, gorovehq/combolite-core#10): a statement's
+ * MANDATORY operand is parsed fail-CLOSED -- on a missing/invalid value the
+ * handler must stop and report, not discard the status and emit a partial/no-op
+ * program with CDB_OK. Genuinely optional clauses keep using proc_match* /
+ * proc_parse_* directly. `what` names the operand for the error message. */
+static cdb_status proc_require_val(proc_compiler *pc, cdb_proc_writer *pw, uint8_t dst_reg,
+                                   const char *what)
+{
+    cdb_status s = proc_parse_val_to_reg(pc, pw, dst_reg);
+    if (s != CDB_OK)
+        proc_set_err(pc, what);
+    return s;
+}
+
+static cdb_status proc_require_arg(proc_compiler *pc, cdb_proc_writer *pw, uint8_t dst_reg,
+                                   const char *what)
+{
+    cdb_status s = proc_parse_arg(pc, pw, dst_reg);
+    if (s != CDB_OK)
+        proc_set_err(pc, what);
+    return s;
 }
 
 static cdb_status proc_parse_ref(proc_compiler *pc, cdb_proc_writer *pw, uint8_t r_store,
@@ -3482,7 +3519,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             uint8_t r_name = proc_alloc_temp_reg(pc);
             uint8_t r_model = proc_alloc_temp_reg(pc);
             uint8_t m_args[2];
-            proc_parse_val_to_reg(pc, pw, r_name);
+            if (proc_require_val(pc, pw, r_name, "Expected store name") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             /* MODEL is optional (defaults to document); but when present it must
              * be followed by a recognized model type -- reject fail-open on a
              * missing/unknown type rather than silently defaulting (F-C1c). */
@@ -3542,8 +3580,10 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             uint8_t r_store = proc_alloc_temp_reg(pc);
             uint8_t r_name = proc_alloc_temp_reg(pc);
             uint8_t m_args[2];
-            proc_parse_val_to_reg(pc, pw, r_store);
-            proc_parse_val_to_reg(pc, pw, r_name);
+            if (proc_require_val(pc, pw, r_store, "Expected series store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_require_val(pc, pw, r_name, "Expected series name") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_store;
             m_args[1] = r_name;
             cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_TS_SERIES, 2, m_args);
@@ -3661,13 +3701,18 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_sch = proc_alloc_temp_reg(pc);
         uint8_t m_args[2];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_sch);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_sch, "Expected schema") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
-            proc_parse_val_to_reg(pc, pw, r_sch);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_require_val(pc, pw, r_sch, "Expected schema") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_store;
         m_args[1] = r_sch;

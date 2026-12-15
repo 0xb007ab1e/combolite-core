@@ -15,6 +15,12 @@ static const char *const bad[] = {
     "WOBBLE 5;", "ZZZ;",
     /* F-C1c: MODEL present but missing / unknown store model must be rejected */
     "CREATE STORE \"x\" MODEL;", "CREATE STORE \"x\" MODEL notamodel;",
+    /* F-C1c DDL slice: a missing REQUIRED operand must fail closed, not compile
+     * to a partial/no-op program (gorovehq/combolite-core#10). */
+    "CREATE STORE;", "CREATE STORE",
+    "CREATE SERIES;", "CREATE SERIES \"s\";",
+    "ADD SCHEMA;", "ADD SCHEMA \"store\";",
+    "ADD SCHEMA(\"store\");", "ADD SCHEMA(\"store\", \"{}\";",
 };
 static const char *const good[] = {
     "", ";",
@@ -26,6 +32,12 @@ static const char *const good[] = {
     "unlink(type: 1, from: [10, 100], to: [20, 200]);",
     "downsample(source: [1, 1], into: [1, 2], step: 60, from: 0, to: 1000);",
     "CREATE LINK TYPE \"authored\" CARDINALITY 1:N ENFORCED;",
+    /* F-C1c characterization net: the well-formed DDL forms must still compile
+     * after the required-operand tightening (no over-correction). */
+    "CREATE STORE \"x\";",
+    "CREATE SERIES \"s\" \"name\";",
+    "ADD SCHEMA \"store\" \"{}\";",
+    "ADD SCHEMA(\"store\", \"{}\");",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
