@@ -3125,12 +3125,17 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_scope = proc_alloc_temp_reg(pc);
         uint8_t r_perms = proc_alloc_temp_reg(pc);
         uint8_t m_args[3];
-        proc_parse_arg(pc, pw, r_pid);
+        if (proc_require_arg(pc, pw, r_pid, "Expected principal id") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match(pc, CDB_TOK_COMMA, NULL);
-        proc_parse_arg(pc, pw, r_scope);
+        if (proc_require_arg(pc, pw, r_scope, "Expected scope") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match(pc, CDB_TOK_COMMA, NULL);
-        proc_parse_arg(pc, pw, r_perms);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after check_perm arguments", NULL);
+        if (proc_require_arg(pc, pw, r_perms, "Expected perms") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after check_perm arguments", NULL)
+            != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_pid;
         m_args[1] = r_scope;
         m_args[2] = r_perms;
@@ -3150,16 +3155,19 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             uint8_t r_scope = proc_alloc_temp_reg(pc);
             uint8_t r_perms = proc_alloc_temp_reg(pc);
             uint8_t m_args[3];
-            proc_parse_val_to_reg(pc, pw, r_pid);
+            if (proc_require_val(pc, pw, r_pid, "Expected principal id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match_str(pc, "SCOPE")) {
-                proc_parse_val_to_reg(pc, pw, r_scope);
+                if (proc_require_val(pc, pw, r_scope, "Expected scope after SCOPE") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             } else {
                 uint8_t zenc[16];
                 size_t zl = encode_int_val(0, zenc, sizeof(zenc));
                 cdb_proc_write_load_const(pw, r_scope, zenc, zl);
             }
             if (proc_match_str(pc, "PERMS") || proc_match_str(pc, "PERM")) {
-                proc_parse_val_to_reg(pc, pw, r_perms);
+                if (proc_require_val(pc, pw, r_perms, "Expected perms after PERMS") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             } else {
                 uint8_t renc[16];
                 size_t rl = encode_int_val(1, renc, sizeof(renc));
@@ -3184,7 +3192,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t m_args[3];
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_target);
+            if (proc_require_arg(pc, pw, r_target, "Expected rotate target") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
                 proc_parse_arg(pc, pw, r_id);
                 if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
@@ -3205,14 +3214,21 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
                 cdb_proc_write_load_const(pw, r_target, zenc, zl);
                 cdb_proc_write_load_const(pw, r_id, zenc, zl);
                 proc_match_str(pc, "KEY");
-                proc_parse_val_to_reg(pc, pw, r_uri);
+                if (proc_require_val(pc, pw, r_uri, "Expected key uri after ROTATE MASTER")
+                    != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             } else if (proc_match_str(pc, "ENCLAVE")) {
                 uint8_t oenc[16];
                 size_t ol = encode_int_val(1, oenc, sizeof(oenc));
                 cdb_proc_write_load_const(pw, r_target, oenc, ol);
-                proc_parse_val_to_reg(pc, pw, r_id);
+                if (proc_require_val(pc, pw, r_id, "Expected enclave id") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
                 proc_match_str(pc, "KEY");
-                proc_parse_val_to_reg(pc, pw, r_uri);
+                if (proc_require_val(pc, pw, r_uri, "Expected key uri") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
+            } else {
+                proc_set_err(pc, "Expected MASTER or ENCLAVE after ROTATE");
+                return CDB_E_INVALID_ARG;
             }
         }
         m_args[0] = r_target;
@@ -3232,10 +3248,13 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_eid = proc_alloc_temp_reg(pc);
         uint8_t r_key = proc_alloc_temp_reg(pc);
         uint8_t m_args[2];
-        proc_parse_arg(pc, pw, r_eid);
+        if (proc_require_arg(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match(pc, CDB_TOK_COMMA, NULL);
-        proc_parse_arg(pc, pw, r_key);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+        if (proc_require_arg(pc, pw, r_key, "Expected enclave key") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_eid;
         m_args[1] = r_key;
         cdb_proc_write_call_mutation_ex(pw, out_reg, mut_op, 2, m_args);
@@ -3248,9 +3267,11 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_eid = proc_alloc_temp_reg(pc);
         uint8_t r_key = proc_alloc_temp_reg(pc);
         uint8_t m_args[2];
-        proc_parse_val_to_reg(pc, pw, r_eid);
+        if (proc_require_val(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match_str(pc, "KEY");
-        proc_parse_val_to_reg(pc, pw, r_key);
+        if (proc_require_val(pc, pw, r_key, "Expected enclave key") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_eid;
         m_args[1] = r_key;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_OPEN_ENCLAVE, 2, m_args);
@@ -3268,18 +3289,25 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_pk = proc_alloc_temp_reg(pc);
         uint8_t m_args[3];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_pid);
+            if (proc_require_arg(pc, pw, r_pid, "Expected principal id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_tid);
+            if (proc_require_arg(pc, pw, r_tid, "Expected tenant id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_pk);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_pk, "Expected public key") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_pid);
+            if (proc_require_val(pc, pw, r_pid, "Expected principal id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "TENANT");
-            proc_parse_val_to_reg(pc, pw, r_tid);
+            if (proc_require_val(pc, pw, r_tid, "Expected tenant id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "PUBKEY");
-            proc_parse_val_to_reg(pc, pw, r_pk);
+            if (proc_require_val(pc, pw, r_pk, "Expected public key") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_pid;
         m_args[1] = r_tid;
@@ -3300,27 +3328,36 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_perms = proc_alloc_temp_reg(pc);
         uint8_t m_args[4];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_rid);
+            if (proc_require_arg(pc, pw, r_rid, "Expected role id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_pid);
+            if (proc_require_arg(pc, pw, r_pid, "Expected principal id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_scope);
+            if (proc_require_arg(pc, pw, r_scope, "Expected scope") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_perms);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_perms, "Expected perms") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_rid);
+            if (proc_require_val(pc, pw, r_rid, "Expected role id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "TO");
-            proc_parse_val_to_reg(pc, pw, r_pid);
+            if (proc_require_val(pc, pw, r_pid, "Expected principal id after TO") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match_str(pc, "SCOPE")) {
-                proc_parse_val_to_reg(pc, pw, r_scope);
+                if (proc_require_val(pc, pw, r_scope, "Expected scope after SCOPE") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             } else {
                 uint8_t zenc[16];
                 size_t zl = encode_int_val(0, zenc, sizeof(zenc));
                 cdb_proc_write_load_const(pw, r_scope, zenc, zl);
             }
             proc_match_str(pc, "PERMS");
-            proc_parse_val_to_reg(pc, pw, r_perms);
+            if (proc_require_val(pc, pw, r_perms, "Expected perms") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_pid;
         m_args[1] = r_rid;
@@ -3337,8 +3374,10 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '('", NULL);
         uint8_t r_name = proc_alloc_temp_reg(pc);
         uint8_t m_args[1];
-        proc_parse_arg(pc, pw, r_name);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+        if (proc_require_arg(pc, pw, r_name, "Expected trigger name") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_name;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_TRIGGER_UNREG, 1, m_args);
         pc->next_reg = base_reg;
@@ -3349,8 +3388,10 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '('", NULL);
         uint8_t r_sid = proc_alloc_temp_reg(pc);
         uint8_t m_args[1];
-        proc_parse_arg(pc, pw, r_sid);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+        if (proc_require_arg(pc, pw, r_sid, "Expected store id") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_sid;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_DROP_STORE, 1, m_args);
         pc->next_reg = base_reg;
@@ -3361,7 +3402,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         if (proc_match_str(pc, "TRIGGER")) {
             uint8_t r_name = proc_alloc_temp_reg(pc);
             uint8_t m_args[1];
-            proc_parse_val_to_reg(pc, pw, r_name);
+            if (proc_require_val(pc, pw, r_name, "Expected trigger name") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_name;
             cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_TRIGGER_UNREG, 1, m_args);
             pc->next_reg = base_reg;
@@ -3369,7 +3411,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         } else if (proc_match_str(pc, "STORE")) {
             uint8_t r_sid = proc_alloc_temp_reg(pc);
             uint8_t m_args[1];
-            proc_parse_val_to_reg(pc, pw, r_sid);
+            if (proc_require_val(pc, pw, r_sid, "Expected store id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_sid;
             cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_DROP_STORE, 1, m_args);
             pc->next_reg = base_reg;

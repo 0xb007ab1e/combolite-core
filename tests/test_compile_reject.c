@@ -27,6 +27,14 @@ static const char *const bad[] = {
     "PATCH DOC \"x\";", "REPLACE DOC \"x\" \"e\";",
     "DELETE FROM;", "DELETE FROM \"x\";",
     "update(\"t\", 5);", "delete(\"s\");",
+    /* F-C1c security/RBAC slice (#10): required operands on privilege,
+     * key-rotation and destructive-drop statements fail closed. */
+    "GRANT;", "GRANT ROLE 1 TO;", "grant_role(1, 2, 0);",
+    "CHECK PERM;", "CHECK PERM 1 SCOPE;", "check_perm(1, 0);",
+    "ROTATE MASTER;", "ROTATE foo;", "ROTATE ENCLAVE 1 KEY;",
+    "REGISTER PRINCIPAL 1 TENANT;", "register_principal(1, 2);",
+    "OPEN ENCLAVE 1;", "create_enclave(1);",
+    "DROP STORE;", "DROP TRIGGER;", "drop_store();",
 };
 static const char *const good[] = {
     "", ";",
@@ -52,6 +60,12 @@ static const char *const good[] = {
     "REPLACE DOC \"s\" 5 WITH \"{}\";",
     "DELETE FROM \"s\" WHERE ID = 5;",
     "delete(\"s\", 5);",
+    "GRANT ROLE 1 TO 2 PERMS 7;", "grant_role(1, 2, 0, 7);",
+    "CHECK PERM 1 SCOPE 0 PERMS 1;", "check_perm(1, 0, 1);",
+    "ROTATE MASTER KEY \"uri\";", "ROTATE ENCLAVE 1 KEY \"uri\";",
+    "REGISTER PRINCIPAL 1 TENANT 2 PUBKEY \"pk\";", "register_principal(1, 2, \"pk\");",
+    "OPEN ENCLAVE 1 KEY \"k\";", "create_enclave(1, \"k\");",
+    "DROP STORE 5;", "DROP TRIGGER \"t\";", "drop_store(5);",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
