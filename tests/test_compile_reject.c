@@ -34,6 +34,7 @@ static const char *const bad[] = {
     "ROTATE MASTER;", "ROTATE foo;", "ROTATE ENCLAVE 1 KEY;",
     "REGISTER PRINCIPAL 1 TENANT;", "register_principal(1, 2);",
     "OPEN ENCLAVE 1;", "create_enclave(1);",
+    "CREATE ENCLAVE;", "CREATE ENCLAVE 1 KEY;",
     "DROP STORE;", "DROP TRIGGER;", "drop_store();",
     /* F-C1c timeseries/trigger/link slice (#10): required operands on TS
      * writes/retention/downsample, trigger and link definitions, and link
@@ -78,6 +79,7 @@ static const char *const good[] = {
     "ROTATE MASTER KEY \"uri\";", "ROTATE ENCLAVE 1 KEY \"uri\";",
     "REGISTER PRINCIPAL 1 TENANT 2 PUBKEY \"pk\";", "register_principal(1, 2, \"pk\");",
     "OPEN ENCLAVE 1 KEY \"k\";", "create_enclave(1, \"k\");",
+    "CREATE ENCLAVE 1 KEY \"k\";",
     "DROP STORE 5;", "DROP TRIGGER \"t\";", "drop_store(5);",
     "append(\"s\", \"x\", 1, 2);",
     "prune(\"s\", \"x\", 100);",

@@ -3438,9 +3438,11 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             uint8_t r_eid = proc_alloc_temp_reg(pc);
             uint8_t r_key = proc_alloc_temp_reg(pc);
             uint8_t m_args[2];
-            proc_parse_val_to_reg(pc, pw, r_eid);
+            if (proc_require_val(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "KEY");
-            proc_parse_val_to_reg(pc, pw, r_key);
+            if (proc_require_val(pc, pw, r_key, "Expected enclave key") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_eid;
             m_args[1] = r_key;
             cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_CREATE_ENCLAVE, 2, m_args);
