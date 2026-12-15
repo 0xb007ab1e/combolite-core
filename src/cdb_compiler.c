@@ -3051,10 +3051,13 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_peer = proc_alloc_temp_reg(pc);
         uint8_t m_args[1];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_peer);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after peer(id)", NULL);
+            if (proc_require_arg(pc, pw, r_peer, "Expected peer id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after peer(id)", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_peer);
+            if (proc_require_val(pc, pw, r_peer, "Expected peer id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_peer;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_SET_PEER, 1, m_args);
@@ -3070,7 +3073,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             cdb_lexer_next(&pc->lex, &sub_tok);
             uint8_t r_peer = proc_alloc_temp_reg(pc);
             uint8_t m_args[1];
-            proc_parse_val_to_reg(pc, pw, r_peer);
+            if (proc_require_val(pc, pw, r_peer, "Expected peer id after SET PEER") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_peer;
             cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_SET_PEER, 1, m_args);
             pc->next_reg = base_reg;
@@ -3085,11 +3089,14 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             uint8_t r_series = proc_alloc_temp_reg(pc);
             uint8_t r_age = proc_alloc_temp_reg(pc);
             uint8_t m_args[3];
-            proc_parse_val_to_reg(pc, pw, r_store);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "SERIES");
-            proc_parse_val_to_reg(pc, pw, r_series);
+            if (proc_require_val(pc, pw, r_series, "Expected series") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "AGE");
-            proc_parse_val_to_reg(pc, pw, r_age);
+            if (proc_require_val(pc, pw, r_age, "Expected retention age after AGE") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             m_args[0] = r_store;
             m_args[1] = r_series;
             m_args[2] = r_age;
@@ -3109,10 +3116,13 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_slice = proc_alloc_temp_reg(pc);
         uint8_t m_args[1];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_slice);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after sync(...)", NULL);
+            if (proc_require_arg(pc, pw, r_slice, "Expected slice") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after sync(...)", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_slice);
+            if (proc_require_val(pc, pw, r_slice, "Expected slice") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_slice;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_SYNC_IMPORT, 1, m_args);
@@ -4020,9 +4030,11 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_len = proc_alloc_temp_reg(pc);
         uint8_t m_args[4];
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_page);
+            if (proc_require_arg(pc, pw, r_page, "Expected page") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
                 proc_parse_arg(pc, pw, r_cnt);
             } else {
@@ -4039,9 +4051,11 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
             }
             proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "PAGE");
-            proc_parse_val_to_reg(pc, pw, r_page);
+            if (proc_require_val(pc, pw, r_page, "Expected page after PAGE") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match_str(pc, "COUNT")) {
                 proc_parse_val_to_reg(pc, pw, r_cnt);
             } else {
@@ -4073,10 +4087,13 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_content = proc_alloc_temp_reg(pc);
         uint8_t m_args[2];
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '(' after create_blob", NULL);
-        proc_parse_arg(pc, pw, r_store);
+        if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match(pc, CDB_TOK_COMMA, NULL);
-        proc_parse_arg(pc, pw, r_content);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+        if (proc_require_arg(pc, pw, r_content, "Expected blob content") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_store;
         m_args[1] = r_content;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_BLOB_CREATE, 2, m_args);
@@ -4091,10 +4108,13 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t r_ref = proc_alloc_temp_reg(pc);
         uint8_t m_args[2];
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '(' after read_blob", NULL);
-        proc_parse_arg(pc, pw, r_store);
+        if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_match(pc, CDB_TOK_COMMA, NULL);
-        proc_parse_arg(pc, pw, r_ref);
-        proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+        if (proc_require_arg(pc, pw, r_ref, "Expected blob reference") != CDB_OK)
+            return CDB_E_INVALID_ARG;
+        if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+            return CDB_E_INVALID_ARG;
         m_args[0] = r_store;
         m_args[1] = r_ref;
         cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_BLOB_READ, 2, m_args);
@@ -4493,7 +4513,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         cdb_lexer_next(&pc->lex, &tok);
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '(' after yield", NULL);
         uint8_t r_val = proc_alloc_temp_reg(pc);
-        proc_parse_arg(pc, pw, r_val);
+        if (proc_require_arg(pc, pw, r_val, "Expected yield value") != CDB_OK)
+            return CDB_E_INVALID_ARG;
         proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after yield argument", NULL);
 
         if (proc_match(pc, CDB_TOK_PIPE, NULL) || proc_match(pc, CDB_TOK_PIPE_FWD, NULL)) {
@@ -4502,7 +4523,8 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
                 if (cdb_token_equals_ci(&sink_tok, "into") || sink_tok.kind == CDB_TOK_KW_INTO) {
                     proc_expect(pc, CDB_TOK_LPAREN, "Expected '(' after into", NULL);
                     uint8_t r_store = proc_alloc_temp_reg(pc);
-                    proc_parse_arg(pc, pw, r_store);
+                    if (proc_require_arg(pc, pw, r_store, "Expected into store") != CDB_OK)
+                        return CDB_E_INVALID_ARG;
                     proc_expect(pc, CDB_TOK_RPAREN, "Expected ')' after into argument", NULL);
 
                     uint8_t m_args[2];
