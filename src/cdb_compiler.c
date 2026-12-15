@@ -4162,26 +4162,33 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t argc = 2;
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_data);
+            if (proc_require_arg(pc, pw, r_data, "Expected row/document") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
                 proc_parse_arg(pc, pw, r_sum);
                 argc = 3;
             }
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "VALUES");
             if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-                proc_parse_val_to_reg(pc, pw, r_data);
+                if (proc_require_val(pc, pw, r_data, "Expected row/document") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
                 if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
                     proc_parse_val_to_reg(pc, pw, r_sum);
                     argc = 3;
                 }
-                proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+                if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             } else {
-                proc_parse_val_to_reg(pc, pw, r_data);
+                if (proc_require_val(pc, pw, r_data, "Expected row/document") != CDB_OK)
+                    return CDB_E_INVALID_ARG;
             }
         }
         m_args[0] = r_store;
@@ -4203,21 +4210,28 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t m_args[3];
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_entry);
+            if (proc_require_arg(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_data);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_data, "Expected update data") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "SET");
-            proc_parse_val_to_reg(pc, pw, r_data);
+            if (proc_require_val(pc, pw, r_data, "Expected update data after SET") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "WHERE");
             proc_match_str(pc, "ID");
             proc_match_str(pc, "ENTRY");
             proc_match(pc, CDB_TOK_EQ, NULL);
-            proc_parse_val_to_reg(pc, pw, r_entry);
+            if (proc_require_val(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_store;
         m_args[1] = r_entry;
@@ -4239,17 +4253,24 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t m_args[3];
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_entry);
+            if (proc_require_arg(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_data);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_data, "Expected patch data") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
-            proc_parse_val_to_reg(pc, pw, r_entry);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_require_val(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "WITH");
-            proc_parse_val_to_reg(pc, pw, r_data);
+            if (proc_require_val(pc, pw, r_data, "Expected patch data") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_store;
         m_args[1] = r_entry;
@@ -4273,21 +4294,28 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t argc = 3;
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_entry);
+            if (proc_require_arg(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_data);
+            if (proc_require_arg(pc, pw, r_data, "Expected replacement document") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match(pc, CDB_TOK_COMMA, NULL)) {
                 proc_parse_arg(pc, pw, r_sum);
                 argc = 4;
             }
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
-            proc_parse_val_to_reg(pc, pw, r_entry);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_require_val(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "WITH");
-            proc_parse_val_to_reg(pc, pw, r_data);
+            if (proc_require_val(pc, pw, r_data, "Expected replacement document") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             if (proc_match_str(pc, "SUMMARY")) {
                 proc_parse_val_to_reg(pc, pw, r_sum);
                 argc = 4;
@@ -4318,17 +4346,22 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
         uint8_t m_args[2];
 
         if (proc_match(pc, CDB_TOK_LPAREN, NULL)) {
-            proc_parse_arg(pc, pw, r_store);
+            if (proc_require_arg(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match(pc, CDB_TOK_COMMA, NULL);
-            proc_parse_arg(pc, pw, r_entry);
-            proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL);
+            if (proc_require_arg(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
+            if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
+                return CDB_E_INVALID_ARG;
         } else {
-            proc_parse_val_to_reg(pc, pw, r_store);
+            if (proc_require_val(pc, pw, r_store, "Expected store") != CDB_OK)
+                return CDB_E_INVALID_ARG;
             proc_match_str(pc, "WHERE");
             proc_match_str(pc, "ID");
             proc_match_str(pc, "ENTRY");
             proc_match(pc, CDB_TOK_EQ, NULL);
-            proc_parse_val_to_reg(pc, pw, r_entry);
+            if (proc_require_val(pc, pw, r_entry, "Expected entry id") != CDB_OK)
+                return CDB_E_INVALID_ARG;
         }
         m_args[0] = r_store;
         m_args[1] = r_entry;

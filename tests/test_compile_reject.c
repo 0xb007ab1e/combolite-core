@@ -21,6 +21,12 @@ static const char *const bad[] = {
     "CREATE SERIES;", "CREATE SERIES \"s\";",
     "ADD SCHEMA;", "ADD SCHEMA \"store\";",
     "ADD SCHEMA(\"store\");", "ADD SCHEMA(\"store\", \"{}\";",
+    /* F-C1c DML slice: required operands (#10) */
+    "INSERT INTO;", "INSERT INTO \"x\";",
+    "UPDATE;", "UPDATE \"x\" SET;",
+    "PATCH DOC \"x\";", "REPLACE DOC \"x\" \"e\";",
+    "DELETE FROM;", "DELETE FROM \"x\";",
+    "update(\"t\", 5);", "delete(\"s\");",
 };
 static const char *const good[] = {
     "", ";",
@@ -38,6 +44,14 @@ static const char *const good[] = {
     "CREATE SERIES \"s\" \"name\";",
     "ADD SCHEMA \"store\" \"{}\";",
     "ADD SCHEMA(\"store\", \"{}\");",
+    "INSERT INTO \"docs\" \"{}\";",
+    "INSERT INTO \"t\" VALUES (\"{}\");",
+    "UPDATE \"t\" SET \"{}\" WHERE ID = 5;",
+    "update(\"t\", 5, \"{}\");",
+    "PATCH DOC \"s\" 5 WITH \"{}\";",
+    "REPLACE DOC \"s\" 5 WITH \"{}\";",
+    "DELETE FROM \"s\" WHERE ID = 5;",
+    "delete(\"s\", 5);",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
