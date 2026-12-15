@@ -35,6 +35,19 @@ static const char *const bad[] = {
     "REGISTER PRINCIPAL 1 TENANT;", "register_principal(1, 2);",
     "OPEN ENCLAVE 1;", "create_enclave(1);",
     "DROP STORE;", "DROP TRIGGER;", "drop_store();",
+    /* F-C1c timeseries/trigger/link slice (#10): required operands on TS
+     * writes/retention/downsample, trigger and link definitions, and link
+     * mutations fail closed. "DOWNSAMPLE SOURCE 1:1 INTO;" is the #10 repro. */
+    "APPEND;", "append(\"s\");", "APPEND INTO \"s\";",
+    "PRUNE;", "prune(\"s\");",
+    "retention(\"s\");", "retention(\"s\", \"x\");",
+    "APPLY RETENTION;",
+    "DOWNSAMPLE SOURCE 1:1 INTO;", "downsample(source: [1, 1]);",
+    "create_series(\"s\");", "series(\"s\");", "create_store(\"x\");",
+    "CREATE TRIGGER;", "CREATE TRIGGER \"t\" ON;", "create_trigger(\"t\", \"s\");",
+    "CREATE LINK TYPE;", "create_link_type(\"x\");",
+    "LINK;", "link(type: 1, from: [10, 100]);",
+    "unlink(1);", "REINFORCE;",
 };
 static const char *const good[] = {
     "", ";",
@@ -66,6 +79,12 @@ static const char *const good[] = {
     "REGISTER PRINCIPAL 1 TENANT 2 PUBKEY \"pk\";", "register_principal(1, 2, \"pk\");",
     "OPEN ENCLAVE 1 KEY \"k\";", "create_enclave(1, \"k\");",
     "DROP STORE 5;", "DROP TRIGGER \"t\";", "drop_store(5);",
+    "append(\"s\", \"x\", 1, 2);",
+    "prune(\"s\", \"x\", 100);",
+    "retention(\"s\", \"x\", 3600);",
+    "CREATE TRIGGER \"t\" ON \"s\" AFTER INSERT EXECUTE \"p\";",
+    "create_series(\"s\", \"x\");",
+    "CREATE LINK TYPE \"a\" CARDINALITY 1:1;",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
