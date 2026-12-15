@@ -100,6 +100,13 @@ and [`FAQ.md`](docs/FAQ.md) for answers on the build, data models, CMBQL, and cr
 
 All public database interfaces are declared in `<combolite/combolite.h>`.
 
+> **Public consumer facade (ADR-0016 / ADR-0017, F0).** External applications that embed
+> combolite through a **stable, versioned** surface — rather than reaching into `src/` —
+> use `<combolite/cdb_db.h>`: an opaque `cdb_conn` handle with `cdb_conn_open`/`close`,
+> transactions (`cdb_conn_tx_begin`/`commit`/`abort`), and `CDB_ABI_VERSION` + the runtime
+> `cdb_abi_version()` query. In-tree siblings keep direct-`src/` consumption (ADR-0012). F0
+> is the open/close/txn + versioning skeleton; **CMBQL submit + row iteration land in F1**.
+
 ### Minimal Lifecycle Example
 
 ```c
