@@ -49,6 +49,17 @@ static const char *const bad[] = {
     "CREATE LINK TYPE;", "create_link_type(\"x\");",
     "LINK;", "link(type: 1, from: [10, 100]);",
     "unlink(1);", "REINFORCE;",
+    /* F-C1c misc slice (#10 follow-up): required operands on peer/sync,
+     * SET PEER / SET RETENTION, and blob create/read/free fail closed. */
+    "PEER;", "peer();", "set_peer();", "SET PEER;",
+    "SET RETENTION;", "SET RETENTION \"s\" SERIES \"x\" AGE;",
+    "SYNC;", "sync();", "SYNC IMPORT;",
+    "FREE BLOB;", "free_blob();", "free_blob(\"s\");", "FREE BLOB \"s\";",
+    "create_blob();", "create_blob(\"s\");",
+    "read_blob();", "read_blob(\"s\");",
+    /* Completeness audit: the yield/into piped-flux sink was still fail-open.
+     * (CREATE ENCLAVE kw is fixed on the RBAC slice branch / PR #128.) */
+    "yield();", "yield(5) | into();",
 };
 static const char *const good[] = {
     "", ";",
@@ -87,6 +98,15 @@ static const char *const good[] = {
     "CREATE TRIGGER \"t\" ON \"s\" AFTER INSERT EXECUTE \"p\";",
     "create_series(\"s\", \"x\");",
     "CREATE LINK TYPE \"a\" CARDINALITY 1:1;",
+    /* COMPACT's argument is genuinely optional (defaulted) — must stay lenient. */
+    "COMPACT;", "compact(5);",
+    "peer(1);", "SET PEER 2;",
+    "SYNC IMPORT 3;", "sync(4);",
+    "SET RETENTION \"s\" SERIES \"x\" AGE 3600;",
+    "free_blob(\"s\", 10);", "FREE BLOB \"s\" PAGE 10;",
+    "create_blob(\"s\", \"data\");", "read_blob(\"s\", 5);",
+    "yield(5) | into(\"docs\");",
+    "RETURN;", "RETURN 5;",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
