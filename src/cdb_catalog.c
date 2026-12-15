@@ -845,7 +845,8 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
 
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
-                                      uint64_t now_ns, uint64_t *id)
+                                      uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
+                                      uint64_t *id)
 {
     cdb_enclave_info info;
     uint8_t ref[REF_SIZE];
@@ -870,7 +871,9 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     info.rotate_last = now_ns; /* creation time until the first rotation (14.3.4) */
     info.rotate_interval = rotate_interval;
     info.rotate_overdue = rotate_overdue;
-    /* root pages (19) and held log (21) stay 0 until they exist (14.3.5, 14.4.10). */
+    info.root_primary = root_primary; /* field 19: the caller wrote these in this commit */
+    info.root_mirror = root_mirror;
+    /* the held log (21) stays 0 until its first held record (14.4.10). */
 
     if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
         return s;

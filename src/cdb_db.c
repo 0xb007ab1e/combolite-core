@@ -4419,6 +4419,127 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
 
 static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
 
+/* ----------------------------------------- enclave root pages (spec 14.3.5) */
+
+#define CDB_ENCLAVE_ROOT_SIZE 128u
+#define CDB_ENCLAVE_ROOT_VERSION 1u
+static const uint8_t CDB_ENCLAVE_ROOT_MAGIC[8] = { 0x89, 0x43, 0x44, 0x42,
+                                                   0x45, 0x4E, 0x43, 0x0A }; /* \x89CDBENC\n */
+
+/* Writes the 128-byte root payload in the file's byte order (14.3.5). */
+static void enclave_root_encode(uint8_t buf[CDB_ENCLAVE_ROOT_SIZE], cdb_byte_order o,
+                                const cdb_enclave_root *r)
+{
+    memset(buf, 0, CDB_ENCLAVE_ROOT_SIZE); /* reserved words (12, 88) stay zero */
+    memcpy(buf, CDB_ENCLAVE_ROOT_MAGIC, 8);
+    cdb_store_u32(buf + 8, CDB_ENCLAVE_ROOT_VERSION, o);
+    cdb_store_u64(buf + 16, r->domain_id, o);
+    cdb_store_u64(buf + 24, r->commit_seq, o);
+    cdb_store_u64(buf + 32, r->body_root, o);
+    cdb_store_u64(buf + 40, r->mirror_root, o);
+    cdb_store_u64(buf + 48, r->schema_root, o);
+    cdb_store_u64(buf + 56, r->quick_root, o);
+    cdb_store_u64(buf + 64, r->dedup_root, o);
+    cdb_store_u64(buf + 72, r->audit_root, o);
+    cdb_store_u64(buf + 80, r->nib_root, o);
+}
+
+/* Decodes and validates a root payload. CDB_E_CORRUPT on a bad magic, format
+ * version or domain ID (14.3.5). */
+static cdb_status enclave_root_decode(const uint8_t *buf, size_t len, cdb_byte_order o,
+                                      uint64_t expect_domain, cdb_enclave_root *out)
+{
+    if (len < CDB_ENCLAVE_ROOT_SIZE || memcmp(buf, CDB_ENCLAVE_ROOT_MAGIC, 8) != 0
+        || cdb_load_u32(buf + 8, o) != CDB_ENCLAVE_ROOT_VERSION)
+        return CDB_E_CORRUPT;
+    out->domain_id = cdb_load_u64(buf + 16, o);
+    if (out->domain_id != expect_domain)
+        return CDB_E_CORRUPT;
+    out->commit_seq = cdb_load_u64(buf + 24, o);
+    out->body_root = cdb_load_u64(buf + 32, o);
+    out->mirror_root = cdb_load_u64(buf + 40, o);
+    out->schema_root = cdb_load_u64(buf + 48, o);
+    out->quick_root = cdb_load_u64(buf + 56, o);
+    out->dedup_root = cdb_load_u64(buf + 64, o);
+    out->audit_root = cdb_load_u64(buf + 72, o);
+    out->nib_root = cdb_load_u64(buf + 80, o);
+    return CDB_OK;
+}
+
+/* Allocates the two root pages and writes the (empty, M27) root payload to both
+ * in the enclave's domain, so the pager encrypts them under the enclave's page
+ * subkey. The enclave slot must already be open. The pages are dirty until the
+ * caller's commit; both are written alike (14.3.5). */
+static cdb_status enclave_write_roots(cdb_db *db, uint64_t enclave_id, uint64_t commit_seq,
+                                      uint64_t *primary, uint64_t *mirror)
+{
+    uint8_t payload[CDB_ENCLAVE_ROOT_SIZE];
+    cdb_enclave_root r;
+    cdb_page_header t;
+    uint64_t lids[2];
+    cdb_status s;
+    int i;
+
+    memset(&r, 0, sizeof r); /* every catalog root is 0: a new enclave's catalog is empty */
+    r.domain_id = enclave_id;
+    r.commit_seq = commit_seq;
+    enclave_root_encode(payload, db->pager.order, &r);
+
+    for (i = 0; i < 2; i++)
+        if ((s = cdb_pager_alloc(&db->pager, &lids[i])) != CDB_OK)
+            return s;
+    memset(&t, 0, sizeof t);
+    t.type = CDB_PAGE_TYPE_ENCLAVE_ROOT;
+    t.store_id = 0; /* every encrypted page's store id is 0 (12.8) */
+    t.domain_id = enclave_id;
+    for (i = 0; i < 2; i++)
+        if ((s = cdb_pager_write(&db->pager, lids[i], &t, payload, CDB_ENCLAVE_ROOT_SIZE)) != CDB_OK)
+            return s;
+    *primary = lids[0];
+    *mirror = lids[1];
+    return CDB_OK;
+}
+
+static cdb_status db_enclave_root_read_in(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out)
+{
+    cdb_enclave_info rec;
+    cdb_page_header h;
+    uint8_t *page = db->cfg.catalog_page;
+    uint64_t lids[2];
+    cdb_status s;
+    int i;
+
+    if (db == NULL || out == NULL || page == NULL)
+        return CDB_E_INVALID_ARG;
+    if ((s = cdb_catalog_get_enclave(&db->catalog, enclave_id, &rec)) != CDB_OK)
+        return s;
+    if (rec.root_primary == 0 && rec.root_mirror == 0)
+        return CDB_E_NOT_FOUND; /* the enclave has no root pages yet */
+    lids[0] = rec.root_primary;
+    lids[1] = rec.root_mirror;
+    /* Primary first, then the mirror; both bad is CDB_E_CORRUPT (14.3.5). */
+    for (i = 0; i < 2; i++) {
+        if (lids[i] == 0)
+            continue;
+        s = cdb_pager_read(&db->pager, lids[i], page, &h);
+        if (s == CDB_OK && h.type == CDB_PAGE_TYPE_ENCLAVE_ROOT
+            && enclave_root_decode(page + cdb_page_payload_offset(db->pager.fmt), h.payload_len,
+                                   db->pager.order, enclave_id, out)
+                   == CDB_OK)
+            return CDB_OK;
+    }
+    return CDB_E_CORRUPT;
+}
+
+cdb_status cdb_db_enclave_root_read(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_enclave_root_read_in(db, enclave_id, out);
+    cdb_db_unlock(db);
+    return r;
+}
+
 /* Audit #67: record one non-journaled straight-through state change on an op's
  * successful, state-mutating path. Counts only inside an open transaction
  * (outside one there is no savepoint to protect, so the count is irrelevant) and
@@ -4452,7 +4573,7 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     unsigned i;
     int free_idx = -1;
     uint8_t raw_key[32];
-    uint64_t now_ns, new_id = 0;
+    uint64_t now_ns, new_id = 0, commit_seq, rp = 0, rm = 0;
     size_t ref_len;
     cdb_status s;
 
@@ -4481,28 +4602,43 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     if (s != CDB_OK)
         return s;
 
-    /* Commit the public directory record; the catalog assigns the ID (14.3.4).
-     * Rotation interval/overdue default to 0 (the config default, 12.4). */
     now_ns = (uint64_t)cdb_coord_clock(&db->coord);
     if ((s = catalog_ready(db)) != CDB_OK) {
         cdb_crypto_wipe(raw_key, sizeof raw_key);
         return s;
     }
-    s = finish_archive_op(db, cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, 0, 0,
-                                                         now_ns, &new_id));
-    if (s != CDB_OK) {
-        cdb_crypto_wipe(raw_key, sizeof raw_key);
-        return s;
-    }
 
+    /* The ID the record and root pages share, and the commit that writes them,
+     * are both known before the write because the baton is held (single-writer):
+     * no other object can be created in between (14.3.2, 14.3.5). */
+    new_id = cdb_catalog_next_store_id(&db->catalog);
+    commit_seq = db->pager.hs.record.committed_seq + 1;
+
+    /* Open the domain in memory first, so the root pages encrypt under its page
+     * subkey (the pager's key callback reads the live slot). */
     db->enclaves[free_idx].enclave_id = new_id;
     db->enclaves[free_idx].key_version = 1;
     s = enclave_set_key(db, free_idx, raw_key);
     cdb_crypto_wipe(raw_key, sizeof raw_key);
-    if (s != CDB_OK)
-        return s; /* record is committed; a reopen resolves the key again (12.3) */
-
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
+        return s;
+    }
     db->enclaves[free_idx].in_use = 1;
+
+    /* Write the two enclave root pages (14.3.5), then the directory record that
+     * names them in field 19 (14.3.4), as one archive commit. The catalog's
+     * commit flushes the dirty root pages with the record. */
+    s = enclave_write_roots(db, new_id, commit_seq, &rp, &rm);
+    if (s == CDB_OK)
+        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, 0, 0, now_ns, rp, rm, &new_id);
+    s = finish_archive_op(db, s);
+    if (s != CDB_OK) {
+        /* Nothing committed: discard the opened domain so a retry is clean. */
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
+        return s;
+    }
+
     *out_enclave_id = new_id;
     return CDB_OK;
 }

@@ -842,6 +842,27 @@ cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_
  * internal callers that address domains directly, below the enclave catalog;
  * a persistent enclave is made with cdb_db_create_enclave. */
 cdb_status cdb_db_enclave_attach(cdb_db *db, uint64_t domain_id, const char *key_ref);
+
+/* The decoded payload of an enclave root page (spec 14.3.5). A root that is 0
+ * does not exist yet; at M27 an enclave's catalog is empty, so all are 0. */
+typedef struct cdb_enclave_root {
+    uint64_t domain_id;   /* must equal the enclave's ID */
+    uint64_t commit_seq;  /* the archive commit that wrote this version */
+    uint64_t body_root;   /* the domain catalog's primary B+tree root */
+    uint64_t mirror_root; /* its mirror (spec 3.5) */
+    uint64_t schema_root; /* schema history */
+    uint64_t quick_root;  /* quick-query index (derived, 4.8) */
+    uint64_t dedup_root;  /* the domain's own dedup index (1.6) */
+    uint64_t audit_root;  /* the domain's own hash-chained audit series (12.7) */
+    uint64_t nib_root;    /* the domain's own nibblet free-space (14.18.3) */
+} cdb_enclave_root;
+
+/* Reads and validates an open enclave's root page (spec 14.3.5): follows the
+ * directory record's field 19 to the primary root page, falling back to the
+ * mirror, and checks the magic, format version and domain ID. The enclave must
+ * be open (its page subkey decrypts the page). CDB_E_NOT_FOUND when the enclave
+ * or its root pages do not exist; CDB_E_CORRUPT when both copies are bad. */
+cdb_status cdb_db_enclave_root_read(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out);
 cdb_status cdb_db_rotate_master_key(cdb_db *db, const char *new_master_key_uri);
 cdb_status cdb_db_rotate_enclave_key(cdb_db *db, uint64_t enclave_id,
                                      const char *new_enclave_key_uri);

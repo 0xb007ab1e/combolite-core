@@ -15,11 +15,21 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 - **Enclave directory records (M27 Slice A, `feat_m27-enclave-directory`).** An enclave is now a
   persistent catalog object (spec 14.3.4): `cdb_catalog_create_enclave` writes a kind-3 record into
-  the public catalog body (key reference, current key version, rotation state; the enclave root pages
-  of field 19 arrive in Slice B), assigning the enclave's ID from the **shared object counter** so
-  stores and enclaves never collide, and `cdb_catalog_get_enclave` decodes it. `cdb_db_enclave_attach`
+  the public catalog body (key reference, current key version, rotation state, and the enclave root
+  pages of field 19), assigning the enclave's ID from the **shared object counter** so stores and
+  enclaves never collide, and `cdb_catalog_get_enclave` decodes it. `cdb_db_enclave_attach`
   is a low-level raw encryption-domain activation (no catalog record, no page allocation) for the
   pager/salt layer, which addresses domains directly below the enclave catalog.
+- **Enclave root pages (M27 Slice B, `feat_m27-enclave-directory`).** Creating an enclave now writes
+  its two **root pages** (page type `0x000A`, spec 14.3.5) — a 128-byte payload in the file's byte
+  order (magic, format version, domain ID, commit sequence, and seven catalog roots, all 0 for the
+  empty M27 enclave), encrypted under the enclave's page subkey and written alike to a primary and a
+  mirror. `create_enclave` peeks the shared ID, opens the domain in memory so the pages encrypt, writes
+  both, and names them in the directory record's field 19; the root pages and the record land in **one
+  archive commit**, with the in-memory slot cleared on failure. `cdb_db_enclave_root_read` follows
+  field 19 with a primary→mirror fall-back and validates the magic, format version and domain ID. The
+  new multi-page write sequence is held to a dedicated create crash sweep (all-or-nothing recovery
+  across every fault mode, REORDER included).
 
 ### Changed
 

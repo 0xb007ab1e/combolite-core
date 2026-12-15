@@ -150,12 +150,14 @@ uint64_t cdb_catalog_next_store_id(const cdb_catalog *cat);
  * key_ref is the current key version's reference (12.3), at most
  * CDB_ENCLAVE_KEYREF_MAX bytes; rotate_interval (ns, 0 = config default) and
  * rotate_overdue set the public rotation state; now_ns is the creation time,
- * recorded as "last rotated" until the first rotation. The root pages (field 19)
- * are 0 until they are created (14.3.5). get decodes the record; CDB_E_NOT_FOUND
- * for an ID that is not an enclave. */
+ * recorded as "last rotated" until the first rotation. root_primary and
+ * root_mirror name the enclave's two root pages (field 19, 14.3.5); the caller
+ * writes those pages in the same archive commit (0 means none yet). get decodes
+ * the record; CDB_E_NOT_FOUND for an ID that is not an enclave. */
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
-                                      uint64_t now_ns, uint64_t *id);
+                                      uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
+                                      uint64_t *id);
 cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_info *out);
 /* Replaces a vector collection's settings and commits immediately. */
 cdb_status cdb_catalog_set_vector(cdb_catalog *cat, uint64_t store_id, const void *settings,

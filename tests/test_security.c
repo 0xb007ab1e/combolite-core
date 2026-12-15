@@ -267,6 +267,144 @@ static void test_enclave_create_and_roundtrip(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* M27 Slice B: creating an enclave writes its two root pages (type 0x000A,
+ * encrypted under the enclave's page subkey) and names them in the directory
+ * record's field 19, in one archive commit. The root decodes and validates, the
+ * mirror serves when the primary is corrupt, and both survive a reopen. The
+ * enclave's catalog is empty at M27, so every catalog root reads back as 0. */
+static void test_enclave_root_pages(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_root root;
+    cdb_enclave_info rec;
+    cdb_page_header bad;
+    uint64_t primary;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+
+    /* Field 19 names two distinct, nonzero root pages (14.3.4). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, g_enc, &rec));
+    TEST_ASSERT_TRUE(rec.root_primary != 0 && rec.root_mirror != 0);
+    TEST_ASSERT_TRUE(rec.root_primary != rec.root_mirror);
+    primary = rec.root_primary;
+
+    /* The root decodes and validates; the domain matches and the catalog is empty. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    TEST_ASSERT_TRUE(root.commit_seq > 0u);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.body_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.mirror_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.audit_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.nib_root);
+
+    /* Corrupt the primary root page (overwrite it with a public page): the
+     * mirror then serves the read (14.3.5 fall-back). */
+    memset(&bad, 0, sizeof bad);
+    bad.type = CDB_PAGE_TYPE_DATA_TEST;
+    bad.store_id = STORE;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, primary, &bad, "junk", 4));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* The root pages persist across a reopen (read after reopening the enclave). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* M27 Slice B crash sweep: creating an enclave is a new multi-page write
+ * sequence -- two root pages plus the directory record, in one archive commit.
+ * The baseline file exists with no enclave; the workload opens it and creates
+ * one. Recovery after a crash at any point must be all-or-nothing: either the
+ * directory record and both decodable root pages are present, or no enclave is. */
+static void enc_create_setup(void)
+{
+    cdb_header hh = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status enc_create_work(void)
+{
+    cdb_status s;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    if ((s = cdb_db_open(&db, &env, "enccrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc)) != CDB_OK)
+        return s; /* db is left for the reboot, as the salt sweep does */
+    return cdb_db_close(&db);
+}
+
+static void enc_create_check(void)
+{
+    cdb_enclave_info rec;
+    cdb_enclave_root root;
+    cdb_status s;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccrash", &cfg, NULL));
+    /* The enclave is the file's first object, so its ID is deterministically 1. */
+    s = cdb_catalog_get_enclave(&db.catalog, 1u, &rec);
+    TEST_ASSERT_TRUE(s == CDB_OK || s == CDB_E_NOT_FOUND);
+    if (s == CDB_OK) {
+        TEST_ASSERT_TRUE(rec.root_primary != 0 && rec.root_mirror != 0);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 1u, "env://CDB_TEST_ENC"));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, 1u, &root));
+        TEST_ASSERT_EQUAL_UINT64(1u, root.domain_id);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_create_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    enc_create_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, enc_create_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave create crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    enc_create_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                enc_create_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, enc_create_work());
+                cdb_faultenv_reboot(&fe);
+                enc_create_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
 /* ------------------------------------------------------------ Key Rotation */
 
 static void test_master_key_rotation(void)
@@ -1041,6 +1179,8 @@ int main(void)
     RUN_TEST(test_key_provider_file_refusal);
     RUN_TEST(test_tamper_evident_governance_mode);
     RUN_TEST(test_enclave_create_and_roundtrip);
+    RUN_TEST(test_enclave_root_pages);
+    RUN_TEST(test_enclave_create_crash_sweep);
     RUN_TEST(test_master_key_rotation);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);

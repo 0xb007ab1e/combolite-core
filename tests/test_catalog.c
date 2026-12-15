@@ -142,17 +142,19 @@ static void test_create_get_enclave(void)
 
     /* Argument guards (complete mediation, fail-closed). */
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_catalog_create_enclave(&cat, NULL, 0u, 0u, 0u, 0u, &e1));
+                          cdb_catalog_create_enclave(&cat, NULL, 0u, 0u, 0u, 0u, 0u, 0u, &e1));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_catalog_create_enclave(&cat, "x", 0u, 0u, 0u, 0u, &e1));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_catalog_create_enclave(&cat, "x", 1u, 0u, 4u, 0u, &e1)); /* overdue>3 */
-
+                          cdb_catalog_create_enclave(&cat, "x", 0u, 0u, 0u, 0u, 0u, 0u, &e1));
     TEST_ASSERT_EQUAL_INT(
-        CDB_OK, cdb_catalog_create_enclave(&cat, "vault://k1", 10u, 86400u, 2u, 123u, &e1));
+        CDB_E_INVALID_ARG,
+        cdb_catalog_create_enclave(&cat, "x", 1u, 0u, 4u, 0u, 0u, 0u, &e1)); /* overdue>3 */
+
+    /* Field 19 (root pages) round-trips: e1 names pages 11/12, e2 has none yet. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_create_enclave(&cat, "vault://k1", 10u, 86400u, 2u,
+                                                             123u, 11u, 12u, &e1));
     TEST_ASSERT_EQUAL_UINT64(1, e1); /* 0 is the catalog itself */
-    TEST_ASSERT_EQUAL_INT(CDB_OK,
-                          cdb_catalog_create_enclave(&cat, "env://k2", 8u, 0u, 0u, 7u, &e2));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_catalog_create_enclave(&cat, "env://k2", 8u, 0u, 0u, 7u, 0u, 0u, &e2));
     TEST_ASSERT_EQUAL_UINT64(2, e2);
 
     /* A store drawn next shares the counter -- no ID reuse across kinds. */
@@ -168,8 +170,8 @@ static void test_create_get_enclave(void)
     TEST_ASSERT_EQUAL_UINT64(86400u, info.rotate_interval);
     TEST_ASSERT_EQUAL_UINT32(2u, info.rotate_overdue);
     TEST_ASSERT_EQUAL_UINT64(123u, info.rotate_last);
-    TEST_ASSERT_EQUAL_UINT64(0u, info.root_primary); /* Slice A: no root pages yet */
-    TEST_ASSERT_EQUAL_UINT64(0u, info.root_mirror);
+    TEST_ASSERT_EQUAL_UINT64(11u, info.root_primary); /* field 19 round-trips */
+    TEST_ASSERT_EQUAL_UINT64(12u, info.root_mirror);
     TEST_ASSERT_EQUAL_UINT64(0u, info.held_log);
     TEST_ASSERT_TRUE(info.created_commit > 0u);
 
