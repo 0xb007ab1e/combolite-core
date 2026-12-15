@@ -358,3 +358,18 @@ set_tests_properties("combolite-core:test_facade_roundtrip_chaos" PROPERTIES
 # root to read the header/impl text.
 cdb_add_test(test_facade_opaque)
 target_compile_definitions(test_facade_opaque PRIVATE CDB_FACADE_SRCDIR="${PROJECT_SOURCE_DIR}")
+
+# --- ADR-0018 F1: CMBQL query submission + streaming row iteration ---
+# Adversarial: round-trip, compile-error, empty, typed columns, bound parameter
+# (not interpolated), fail-closed null/oversize, guarded double-close, forced
+# open-failure leak-freedom, streaming/conn-reclaim. ASan+UBSan.
+cdb_add_test(test_facade_query)
+
+# Query chaos variant (red->green proof): the SAME binary run with
+# CDB_FACADE_QUERY_CHAOS=1 mis-maps a column, so the round-trip assert fails and
+# WILL_FAIL passes - proving the query gate goes red.
+add_test(NAME "combolite-core:test_facade_query_chaos" COMMAND test_facade_query)
+set_tests_properties("combolite-core:test_facade_query_chaos" PROPERTIES
+  LABELS "combolite-core"
+  ENVIRONMENT "CDB_FACADE_QUERY_CHAOS=1"
+  WILL_FAIL TRUE)

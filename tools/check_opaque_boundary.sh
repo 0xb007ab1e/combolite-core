@@ -36,8 +36,13 @@ done < <(grep -E '^[[:space:]]*#[[:space:]]*include[[:space:]]*"' "$header" || t
 
 # 2. No private engine type token may appear anywhere in the public header
 #    (code OR prose) -- keeping the prose clean too makes the gate unambiguous.
+#    The F1 query surface (ADR-0018) adds opaque cdb_query + public cdb_query_error
+#    + typed column accessors, but MUST NOT name the internal row/cursor/compile/
+#    param types it wraps - those stay in the facade .c.
 for tok in 'struct cdb_db ' 'struct cdb_db;' 'cdb_db_config' 'cdb_pager_config' \
-           'cdb_db_struct_size' 'cdb_header' 'cdb_durability '; do
+           'cdb_db_struct_size' 'cdb_header' 'cdb_durability ' \
+           'cdb_exec_row' 'cdb_exec_cursor' 'cdb_exec_field' 'cdb_compile_error' \
+           'cdb_eval_param'; do
   if grep -qF "$tok" "$header"; then
     report "private engine token present: $tok"
   fi

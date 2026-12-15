@@ -10,17 +10,20 @@
  * embeddable no-heap
  * core (ADR-0002) is unchanged; this layer is the separate heap-backed public
  * surface for consumers that can heap (ADR-0011/0016). */
-#include "combolite/cdb_db.h" /* public: opaque cdb_conn, cdb_conn_config */
+#include "combolite/cdb_db.h" /* public: opaque cdb_conn, cdb_conn_config, cdb_query */
 
 #include <stdlib.h>
 #include <string.h>
 
-#include "cdb_db.h"     /* internal: full struct cdb_db, cdb_db_config, cdb_db_open */
-#include "cdb_doc.h"    /* cdb_doc_buffers_size */
-#include "cdb_header.h" /* cdb_header, CDB_LAYOUT_ADDR64 */
-#include "cdb_index.h"  /* cdb_index_work_size, cdb_index_entries_needed */
-#include "cdb_pager.h"  /* cdb_pager_node, cdb_free_extent, zone page-log2 bounds */
-#include "cdb_ts.h"     /* cdb_ts_work_size */
+#include "cdb_db.h"       /* internal: full struct cdb_db, cdb_db_config, cdb_db_open */
+#include "cdb_compiler.h" /* F1: cdb_compile_query, cdb_compile_error (mapped, not leaked) */
+#include "cdb_doc.h"      /* cdb_doc_buffers_size */
+#include "cdb_exec.h"     /* F1: cdb_exec_open/next/close, cdb_exec_cursor/row, cdb_eval_param */
+#include "cdb_header.h"   /* cdb_header, CDB_LAYOUT_ADDR64 */
+#include "cdb_index.h"    /* cdb_index_work_size, cdb_index_entries_needed */
+#include "cdb_pager.h"    /* cdb_pager_node, cdb_free_extent, zone page-log2 bounds */
+#include "cdb_table.h"    /* cdb_table_buffers_size (query-capable provisioning) */
+#include "cdb_ts.h"       /* cdb_ts_work_size */
 
 /* ------------------------------------------------------------- bounds */
 
@@ -32,11 +35,55 @@
 #define CDB_FACADE_DEFAULT_OPEN 16u      /* default open-store cap */
 #define CDB_FACADE_MAX_OPEN 4096u        /* cap on open-store cap (DoS bound) */
 #define CDB_FACADE_RECORD_OVERHEAD 64u   /* record header before the payload */
+#define CDB_FACADE_IDX_STAGE 16384u      /* index/link write staging (read path unused) */
 
-/* Owned heap buffers, freed as a set on close or on any partial-open failure. */
-#define CDB_FACADE_NBUF 16u
+/* Owned heap buffers, freed as a set on close or on any partial-open failure.
+ * Raised for the F1 query-capable buffers (doc_stage, idx_stage, table_buffers). */
+#define CDB_FACADE_NBUF 24u
 
-/* The opaque handle - defined ONLY here (ADR-0017). */
+/* ------------------------------------------------------- F1 query bounds
+ *
+ * Every caller-influenced query size is bounded and fail-closed (DoS controls,
+ * ADR-0018 STRIDE/D). The result set itself is NOT buffered: the caller drives
+ * cdb_query_next one row at a time. */
+#define CDB_FACADE_MAX_QUERY_TEXT (64u * 1024u)    /* reject larger CMBQL text */
+#define CDB_FACADE_QUERY_WIRE_CAP (64u * 1024u)    /* compiled CMBQ wire plan */
+#define CDB_FACADE_EXEC_SCRATCH_CAP (256u * 1024u) /* executor operator arena */
+#define CDB_FACADE_MAX_PARAMS 32u                  /* bound on bound parameters */
+#define CDB_FACADE_MAX_QUERIES 64u                 /* concurrent queries per conn */
+#define CDB_FACADE_QUERY_MAGIC 0x5147ADE1u         /* "QG ADE1": a live cdb_query */
+
+/* Query lifecycle (ADR-0018). Reused in place across cdb_query_close/open on the
+ * same slot so a closed handle's memory stays valid (guarded double-close, no
+ * use-after-free). */
+typedef enum cdb_query_state {
+    CDB_QS_COMPILED = 0, /* compiled, cursor not yet opened; binds allowed */
+    CDB_QS_OPEN,         /* cursor open, streaming rows */
+    CDB_QS_EOF,          /* stream exhausted */
+    CDB_QS_ERROR,        /* a fail-closed error; no more rows */
+    CDB_QS_CLOSED        /* closed; buffers freed, struct retained by the conn */
+} cdb_query_state;
+
+/* The opaque query handle - defined ONLY here (ADR-0018). Heap-backed; owns its
+ * compiled wire, executor scratch, bound parameters, embedded cursor, and one
+ * current row (single-row => streaming, never a full-result buffer). */
+struct cdb_query {
+    uint32_t magic; /* CDB_FACADE_QUERY_MAGIC when live */
+    cdb_query_state state;
+    cdb_conn *conn; /* owning connection (never freed by the query) */
+    uint8_t *wire;  /* compiled CMBQ wire plan (heap) */
+    size_t wire_cap;
+    size_t wire_len;
+    uint8_t *scratch; /* executor operator arena (heap) */
+    size_t scratch_cap;
+    cdb_eval_param *params; /* bound parameters (heap); internal type, never public */
+    size_t n_params;
+    cdb_exec_cursor cursor; /* internal; never crosses the public ABI */
+    cdb_exec_row row;       /* the one current row; internal, never crosses */
+    int has_current;        /* 1 when `row` holds a valid current row */
+};
+
+/* The opaque connection handle - defined ONLY here (ADR-0017/0018). */
 struct cdb_conn {
     cdb_db db;         /* the full internal engine struct */
     cdb_env env;       /* copied by value; env.ctx is consumer-owned */
@@ -47,6 +94,10 @@ struct cdb_conn {
     long fault_at;    /* test-only: index of the facade_alloc call to fail; -1 = none */
     long fault_seen;  /* test-only: facade_alloc calls so far this open */
     int open;         /* 1 between a successful cdb_db_open and cdb_db_close */
+    /* F1 query registry: bounds live queries and reclaims any left open at
+     * cdb_conn_close; slots are reused in place so a closed handle stays safe to
+     * re-close (no use-after-free). */
+    cdb_query *queries[CDB_FACADE_MAX_QUERIES];
 };
 
 /* --------------------------------------------------------- ABI version */
@@ -97,6 +148,11 @@ static void *facade_alloc(cdb_conn *c, size_t n)
     return p;
 }
 
+/* F1: closes a query's cursor (if open) and frees its heap buffers, leaving the
+ * handle struct in the CLOSED state (the struct itself is retained by the
+ * connection). Forward-declared here; defined with the F1 surface below. */
+static void facade_query_dispose(cdb_query *q);
+
 /* Releases every tracked buffer. Idempotent (clears the table). */
 static void facade_free_owned(cdb_conn *c)
 {
@@ -135,7 +191,12 @@ static cdb_status facade_provision(cdb_conn *c, const cdb_conn_config *cfg, unsi
     size_t arena_size;
     size_t cat_bytes = cdb_index_work_size(page);
     size_t cat_entries = cdb_index_entries_needed(page);
-    size_t doc_bytes = cdb_doc_buffers_size(page, 0);
+    /* Document body cap: reuse the (bounded) record payload so doc and table
+     * buffers are sized to the same ceiling as a record (F1 query path). */
+    size_t doc_max = record_payload;
+    size_t doc_bytes = cdb_doc_buffers_size(page, doc_max);
+    size_t doc_stage_size = doc_max + 2u * page;
+    size_t table_bytes = cdb_table_buffers_size(page, doc_max);
     size_t ts_work_size = cdb_ts_work_size();
 
     /* Bound caller-influenced sizes (fail-closed DoS control). */
@@ -166,6 +227,17 @@ static cdb_status facade_provision(cdb_conn *c, const cdb_conn_config *cfg, unsi
     c->cfg.catalog_page = facade_alloc(c, page);
 
     c->cfg.doc_buffers = facade_alloc(c, doc_bytes);
+    c->cfg.doc_max = doc_max;
+
+    /* F1 query-capable buffers: a table/document scan opens stores that need
+     * per-transaction document staging, index/link staging, and the table
+     * layer's working buffers. Provisioning them (caller-owned, still no engine
+     * logic) lets cdb_exec run a SELECT; F0 (open/close/txn only) did not. */
+    c->cfg.doc_stage = facade_alloc(c, doc_stage_size);
+    c->cfg.doc_stage_size = doc_stage_size;
+    c->cfg.idx_stage = facade_alloc(c, CDB_FACADE_IDX_STAGE);
+    c->cfg.idx_stage_size = CDB_FACADE_IDX_STAGE;
+    c->cfg.table_buffers = facade_alloc(c, table_bytes);
 
     c->cfg.ts_buffers = facade_alloc(c, 3u * page);
     c->cfg.ts_work = facade_alloc(c, ts_work_size);
@@ -276,8 +348,19 @@ cdb_status cdb_conn_open(cdb_conn **out, const cdb_env *env, const char *base,
 cdb_status cdb_conn_close(cdb_conn *c)
 {
     cdb_status st;
+    unsigned i;
     if (c == NULL || !c->open) {
         return CDB_E_INVALID_ARG;
+    }
+    /* Reclaim any query left open on this connection: dispose its cursor/buffers
+     * (fail-closed, no leak) then free the retained handle struct. A query never
+     * outlives its connection. */
+    for (i = 0; i < CDB_FACADE_MAX_QUERIES; i++) {
+        if (c->queries[i] != NULL) {
+            facade_query_dispose(c->queries[i]);
+            free(c->queries[i]);
+            c->queries[i] = NULL;
+        }
     }
     c->open = 0;
     st = cdb_db_close(&c->db);
@@ -314,4 +397,298 @@ cdb_status cdb_conn_tx_abort(cdb_conn *c)
         return CDB_E_INVALID_ARG;
     }
     return cdb_tx_abort(&c->db);
+}
+
+/* ----------------------------------------------------- CMBQL query (F1)
+ *
+ * The query path is an untrusted-input boundary (ADR-0018 STRIDE): caller CMBQL
+ * text and parameter values cross from a possibly hostile external consumer into
+ * the engine. Mitigations enforced here:
+ *   - the text is COMPILED, never string-built into an engine call, so a
+ *     malformed query returns a typed error and never executes (T/injection);
+ *   - user data is bound as TYPED parameters (cdb_query_bind), never
+ *     interpolated into text (T/injection);
+ *   - every caller-influenced size is bounded, fail-closed (D/DoS);
+ *   - the result set is streamed one row at a time, never materialized (D/DoS);
+ *   - the query runs on the connection's own cdb_db, inheriting its access and
+ *     at-rest crypto - the facade opens no side channel (S/E).
+ * This layer stays THIN: it drives cdb_compile_query + cdb_exec_open/next/close
+ * and adds no engine logic (tools/check_no_engine_logic.sh). */
+
+/* Disposes a query's cursor and heap buffers; leaves it CLOSED, struct retained
+ * (so a double-close is a guarded no-op, never a use-after-free). Idempotent. */
+static void facade_query_dispose(cdb_query *q)
+{
+    if (q == NULL || q->state == CDB_QS_CLOSED) {
+        return;
+    }
+    if (q->state == CDB_QS_OPEN || q->state == CDB_QS_EOF) {
+        (void)cdb_exec_close(&q->cursor);
+    }
+    free(q->wire);
+    q->wire = NULL;
+    q->wire_cap = 0;
+    q->wire_len = 0;
+    free(q->scratch);
+    q->scratch = NULL;
+    q->scratch_cap = 0;
+    free(q->params);
+    q->params = NULL;
+    q->n_params = 0;
+    q->has_current = 0;
+    q->state = CDB_QS_CLOSED;
+}
+
+/* Maps the internal compile diagnostic to the PUBLIC cdb_query_error WITHOUT
+ * exposing the internal layout: a typed status, 1-based position, and the
+ * compiler's bounded positional text (never row or parameter data). */
+static void facade_map_compile_error(cdb_query_error *err, cdb_status code,
+                                     const cdb_compile_error *cerr)
+{
+    if (err == NULL) {
+        return;
+    }
+    memset(err, 0, sizeof *err);
+    err->code = code;
+    if (cerr != NULL) {
+        err->line = cerr->line;
+        err->column = cerr->col;
+        /* Bounded copy; message is always NUL-terminated. */
+        {
+            size_t n = sizeof err->message - 1u;
+            size_t i;
+            for (i = 0; i < n && cerr->msg[i] != '\0'; i++) {
+                err->message[i] = cerr->msg[i];
+            }
+            err->message[i] = '\0';
+        }
+    }
+}
+
+/* Finds a free or reusable (closed) query slot; reuses the struct in place so a
+ * stale pointer stays valid memory. Returns the handle (allocating on a fresh
+ * slot) or NULL when the registry is full / allocation fails. */
+static cdb_query *facade_query_acquire(cdb_conn *c)
+{
+    unsigned i;
+    cdb_query *q;
+    for (i = 0; i < CDB_FACADE_MAX_QUERIES; i++) {
+        if (c->queries[i] == NULL) {
+            q = malloc(sizeof *q);
+            if (q == NULL) {
+                return NULL;
+            }
+            c->queries[i] = q;
+            break;
+        }
+        if (c->queries[i]->state == CDB_QS_CLOSED) {
+            q = c->queries[i]; /* reuse in place */
+            break;
+        }
+    }
+    if (i == CDB_FACADE_MAX_QUERIES) {
+        return NULL; /* registry full: bounded, fail-closed */
+    }
+    memset(q, 0, sizeof *q);
+    q->conn = c;
+    return q;
+}
+
+cdb_status cdb_conn_query(cdb_conn *c, const char *cmbql, size_t len, cdb_query **out,
+                          cdb_query_error *err)
+{
+    cdb_query *q;
+    cdb_compile_error cerr;
+    cdb_status st;
+
+    if (err != NULL) {
+        memset(err, 0, sizeof *err);
+    }
+    if (out != NULL) {
+        *out = NULL;
+    }
+    if (c == NULL || !c->open || cmbql == NULL || out == NULL || len == 0) {
+        return CDB_E_INVALID_ARG;
+    }
+    /* Bound the untrusted query text (DoS control, fail-closed). */
+    if (len > CDB_FACADE_MAX_QUERY_TEXT) {
+        if (err != NULL) {
+            err->code = CDB_E_INVALID_ARG;
+        }
+        return CDB_E_INVALID_ARG;
+    }
+
+    q = facade_query_acquire(c);
+    if (q == NULL) {
+        return CDB_E_OUT_OF_BUDGET;
+    }
+    q->wire = malloc(CDB_FACADE_QUERY_WIRE_CAP);
+    q->scratch = malloc(CDB_FACADE_EXEC_SCRATCH_CAP);
+    q->params = malloc(CDB_FACADE_MAX_PARAMS * sizeof *q->params);
+    if (q->wire == NULL || q->scratch == NULL || q->params == NULL) {
+        /* Fail-closed: free the partial handle's buffers; the struct is retained
+         * (CLOSED) by the registry and reclaimed at cdb_conn_close. The cursor is
+         * untouched (never opened), so dispose only frees buffers. */
+        facade_query_dispose(q);
+        return CDB_E_OUT_OF_BUDGET;
+    }
+    q->wire_cap = CDB_FACADE_QUERY_WIRE_CAP;
+    q->scratch_cap = CDB_FACADE_EXEC_SCRATCH_CAP;
+    q->n_params = 0;
+
+    /* Compile CMBQL text -> CMBQ wire against this connection's catalog. A parse
+     * error is typed and positional; it never executes garbage. */
+    memset(&cerr, 0, sizeof cerr);
+    st = cdb_compile_query(cmbql, len, cdb_db_catalog(&c->db), q->wire, q->wire_cap, &q->wire_len,
+                           &cerr);
+    if (st != CDB_OK) {
+        facade_map_compile_error(err, st, &cerr);
+        facade_query_dispose(q); /* fail-closed: nothing escapes, struct retained */
+        return st;
+    }
+
+    q->magic = CDB_FACADE_QUERY_MAGIC;
+    q->state = CDB_QS_COMPILED;
+    q->has_current = 0;
+    *out = q;
+    return CDB_OK;
+}
+
+cdb_status cdb_query_bind(cdb_query *q, uint32_t index, const char *name, size_t name_len,
+                          const cdb_value *value)
+{
+    cdb_eval_param *p;
+    if (q == NULL || value == NULL || q->magic != CDB_FACADE_QUERY_MAGIC) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (name == NULL && name_len != 0) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (q->state != CDB_QS_COMPILED) {
+        /* Binds only before iteration begins (fail-closed state machine). */
+        return CDB_E_STATE;
+    }
+    if (q->n_params >= CDB_FACADE_MAX_PARAMS) {
+        return CDB_E_OUT_OF_BUDGET; /* bounded, fail-closed */
+    }
+    p = &q->params[q->n_params];
+    p->name = name;
+    p->name_len = name_len;
+    p->index = index;
+    p->val = *value; /* typed param, never interpolated into text */
+    q->n_params++;
+    return CDB_OK;
+}
+
+cdb_status cdb_query_next(cdb_query *q, int *has_row)
+{
+    cdb_status st;
+    int has = 0;
+
+    if (q == NULL || has_row == NULL || q->magic != CDB_FACADE_QUERY_MAGIC) {
+        return CDB_E_INVALID_ARG;
+    }
+    *has_row = 0;
+    if (q->state == CDB_QS_CLOSED || q->state == CDB_QS_ERROR) {
+        return CDB_E_STATE;
+    }
+    if (q->state == CDB_QS_EOF) {
+        q->has_current = 0;
+        return CDB_OK; /* stable EOF */
+    }
+    if (q->state == CDB_QS_COMPILED) {
+        /* Test-only chaos lever: force an open failure to prove the fail-closed,
+         * leak-free path (ADR-0018 AC9). Never set in production. */
+        if (getenv("CDB_FACADE_QUERY_OPEN_FAIL") != NULL) {
+            q->state = CDB_QS_ERROR;
+            return CDB_E_IO;
+        }
+        st = cdb_exec_open(&q->cursor, &q->conn->db, q->wire, q->wire_len, q->params, q->n_params,
+                           q->scratch, q->scratch_cap);
+        if (st != CDB_OK) {
+            q->state = CDB_QS_ERROR;
+            return st;
+        }
+        q->state = CDB_QS_OPEN;
+    }
+
+    st = cdb_exec_next(&q->cursor, &q->row, &has);
+    if (st != CDB_OK) {
+        q->state = CDB_QS_ERROR;
+        q->has_current = 0;
+        return st;
+    }
+    if (!has) {
+        q->state = CDB_QS_EOF;
+        q->has_current = 0;
+        *has_row = 0;
+        return CDB_OK;
+    }
+    q->has_current = 1;
+    *has_row = 1;
+    return CDB_OK;
+}
+
+size_t cdb_query_column_count(const cdb_query *q)
+{
+    if (q == NULL || q->magic != CDB_FACADE_QUERY_MAGIC || !q->has_current) {
+        return 0;
+    }
+    return q->row.n_fields;
+}
+
+cdb_status cdb_query_column(const cdb_query *q, size_t i, cdb_value_type *kind, const void **data,
+                            size_t *len)
+{
+    const cdb_value *v;
+    const void *bytes;
+    size_t nbytes;
+
+    if (q == NULL || q->magic != CDB_FACADE_QUERY_MAGIC) {
+        return CDB_E_INVALID_ARG;
+    }
+    if (!q->has_current) {
+        return CDB_E_STATE;
+    }
+    if (i >= q->row.n_fields) {
+        return CDB_E_NOT_FOUND;
+    }
+    v = &q->row.fields[i].val;
+
+    /* Typed, borrowed view - no internal row/field struct crosses the boundary.
+     * Variable-size types expose their decoded payload; fixed scalars expose the
+     * whole encoded value (decodable with cdb_value_read). Borrow valid until the
+     * next cdb_query_next / cdb_query_close. */
+    if (v->payload != NULL) {
+        bytes = v->payload;
+        nbytes = v->payload_len;
+    } else {
+        bytes = v->start;
+        nbytes = v->encoded_len;
+    }
+    /* Test-only chaos lever: mis-map the column view (drop its last byte) so the
+     * round-trip value/length asserts go red (ADR-0018 red->green). Truncation
+     * only, never an over-read. Never set in production. */
+    if (nbytes > 0 && getenv("CDB_FACADE_QUERY_CHAOS") != NULL) {
+        nbytes -= 1u;
+    }
+    if (kind != NULL) {
+        *kind = v->type;
+    }
+    if (data != NULL) {
+        *data = bytes;
+    }
+    if (len != NULL) {
+        *len = nbytes;
+    }
+    return CDB_OK;
+}
+
+cdb_status cdb_query_close(cdb_query *q)
+{
+    if (q == NULL || q->magic != CDB_FACADE_QUERY_MAGIC || q->state == CDB_QS_CLOSED) {
+        return CDB_E_INVALID_ARG; /* guarded double-close: no use-after-free */
+    }
+    facade_query_dispose(q); /* struct retained by the conn registry */
+    return CDB_OK;
 }
