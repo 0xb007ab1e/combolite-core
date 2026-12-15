@@ -15,6 +15,40 @@ static const char *const bad[] = {
     "WOBBLE 5;", "ZZZ;",
     /* F-C1c: MODEL present but missing / unknown store model must be rejected */
     "CREATE STORE \"x\" MODEL;", "CREATE STORE \"x\" MODEL notamodel;",
+    /* F-C1c DDL slice: a missing REQUIRED operand must fail closed, not compile
+     * to a partial/no-op program (gorovehq/combolite-core#10). */
+    "CREATE STORE;", "CREATE STORE",
+    "CREATE SERIES;", "CREATE SERIES \"s\";",
+    "ADD SCHEMA;", "ADD SCHEMA \"store\";",
+    "ADD SCHEMA(\"store\");", "ADD SCHEMA(\"store\", \"{}\";",
+    /* F-C1c DML slice: required operands (#10) */
+    "INSERT INTO;", "INSERT INTO \"x\";",
+    "UPDATE;", "UPDATE \"x\" SET;",
+    "PATCH DOC \"x\";", "REPLACE DOC \"x\" \"e\";",
+    "DELETE FROM;", "DELETE FROM \"x\";",
+    "update(\"t\", 5);", "delete(\"s\");",
+    /* F-C1c security/RBAC slice (#10): required operands on privilege,
+     * key-rotation and destructive-drop statements fail closed. */
+    "GRANT;", "GRANT ROLE 1 TO;", "grant_role(1, 2, 0);",
+    "CHECK PERM;", "CHECK PERM 1 SCOPE;", "check_perm(1, 0);",
+    "ROTATE MASTER;", "ROTATE foo;", "ROTATE ENCLAVE 1 KEY;",
+    "REGISTER PRINCIPAL 1 TENANT;", "register_principal(1, 2);",
+    "OPEN ENCLAVE 1;", "create_enclave(1);",
+    "CREATE ENCLAVE;", "CREATE ENCLAVE 1 KEY;",
+    "DROP STORE;", "DROP TRIGGER;", "drop_store();",
+    /* F-C1c timeseries/trigger/link slice (#10): required operands on TS
+     * writes/retention/downsample, trigger and link definitions, and link
+     * mutations fail closed. "DOWNSAMPLE SOURCE 1:1 INTO;" is the #10 repro. */
+    "APPEND;", "append(\"s\");", "APPEND INTO \"s\";",
+    "PRUNE;", "prune(\"s\");",
+    "retention(\"s\");", "retention(\"s\", \"x\");",
+    "APPLY RETENTION;",
+    "DOWNSAMPLE SOURCE 1:1 INTO;", "downsample(source: [1, 1]);",
+    "create_series(\"s\");", "series(\"s\");", "create_store(\"x\");",
+    "CREATE TRIGGER;", "CREATE TRIGGER \"t\" ON;", "create_trigger(\"t\", \"s\");",
+    "CREATE LINK TYPE;", "create_link_type(\"x\");",
+    "LINK;", "link(type: 1, from: [10, 100]);",
+    "unlink(1);", "REINFORCE;",
 };
 static const char *const good[] = {
     "", ";",
@@ -26,6 +60,33 @@ static const char *const good[] = {
     "unlink(type: 1, from: [10, 100], to: [20, 200]);",
     "downsample(source: [1, 1], into: [1, 2], step: 60, from: 0, to: 1000);",
     "CREATE LINK TYPE \"authored\" CARDINALITY 1:N ENFORCED;",
+    /* F-C1c characterization net: the well-formed DDL forms must still compile
+     * after the required-operand tightening (no over-correction). */
+    "CREATE STORE \"x\";",
+    "CREATE SERIES \"s\" \"name\";",
+    "ADD SCHEMA \"store\" \"{}\";",
+    "ADD SCHEMA(\"store\", \"{}\");",
+    "INSERT INTO \"docs\" \"{}\";",
+    "INSERT INTO \"t\" VALUES (\"{}\");",
+    "UPDATE \"t\" SET \"{}\" WHERE ID = 5;",
+    "update(\"t\", 5, \"{}\");",
+    "PATCH DOC \"s\" 5 WITH \"{}\";",
+    "REPLACE DOC \"s\" 5 WITH \"{}\";",
+    "DELETE FROM \"s\" WHERE ID = 5;",
+    "delete(\"s\", 5);",
+    "GRANT ROLE 1 TO 2 PERMS 7;", "grant_role(1, 2, 0, 7);",
+    "CHECK PERM 1 SCOPE 0 PERMS 1;", "check_perm(1, 0, 1);",
+    "ROTATE MASTER KEY \"uri\";", "ROTATE ENCLAVE 1 KEY \"uri\";",
+    "REGISTER PRINCIPAL 1 TENANT 2 PUBKEY \"pk\";", "register_principal(1, 2, \"pk\");",
+    "OPEN ENCLAVE 1 KEY \"k\";", "create_enclave(1, \"k\");",
+    "CREATE ENCLAVE 1 KEY \"k\";",
+    "DROP STORE 5;", "DROP TRIGGER \"t\";", "drop_store(5);",
+    "append(\"s\", \"x\", 1, 2);",
+    "prune(\"s\", \"x\", 100);",
+    "retention(\"s\", \"x\", 3600);",
+    "CREATE TRIGGER \"t\" ON \"s\" AFTER INSERT EXECUTE \"p\";",
+    "create_series(\"s\", \"x\");",
+    "CREATE LINK TYPE \"a\" CARDINALITY 1:1;",
 };
 static void test_malformed_rejected(void){
     size_t i; for(i=0;i<sizeof bad/sizeof bad[0];i++)
