@@ -832,9 +832,15 @@ cdb_status cdb_db_scrub(cdb_db *db, uint64_t budget, int *pass_done);
  * (14.3.4) and committed, resolves key_ref to the enclave key, and opens it in
  * this session. *out_enclave_id receives the new ID. key_ref is required (the
  * key lives in the keystore, 12.3, so it is resolvable on reopen) and at most
- * CDB_ENCLAVE_KEYREF_MAX bytes. CDB_E_SECURITY without a master key + salt;
- * CDB_E_STATE inside a transaction (a directory record is a catalog change). */
-cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
+ * CDB_ENCLAVE_KEYREF_MAX bytes. rotate_interval (nanoseconds; 0 = the database
+ * configuration's default) and rotate_overdue (0 = the configuration's default,
+ * 1 warn, 2 refuse writes to the domain, 3 refuse to open it; spec 12.4/14.3.4)
+ * set the enclave's rotation policy, recorded in the directory record.
+ * CDB_E_INVALID_ARG for rotate_overdue > 3; CDB_E_SECURITY without a master key +
+ * salt; CDB_E_STATE inside a transaction (a directory record is a catalog
+ * change). */
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                 uint32_t rotate_overdue, uint64_t *out_enclave_id);
 /* Opens an existing enclave from its directory record (spec 14.3.4, 14.3.5): the
  * record is the source of truth, so the caller supplies only the ID. The record's
  * current-version key reference is resolved (never a caller-supplied one), the

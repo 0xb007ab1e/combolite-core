@@ -76,6 +76,28 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
   subkey derivation (distinct derived subkeys per purpose), and **CR3** `unwrap_key` caller wiring
   (route the fixed-nonce-free `cdb_crypto_unwrap_key`, above, into the real open/rotate paths). Pick
   up as their own milestone with design brought to the user.
+- **M27 gap-remediation pass — rotation enforcement (G1/G3 done; G2/G5/G6/G7 open)
+  (`feat_m27-enclave-directory`, 2026-12-15).** A gap analysis of Slices A–C against spec 12.8/14.3.4/
+  14.3.5 and the three tenets found seven gaps. Landed this pass: **G3** — `cdb_db_create_enclave` takes
+  `rotate_interval` (ns) + `rotate_overdue` (0 default / 1 warn / 2 refuse-writes / 3 refuse-open),
+  persisted in the record. **G1** — `cdb_db_open_enclave` enforces refuse-open: an overdue enclave
+  (`now - rotate_last > interval`, interval/overdue defaulting to the db config) with response 3 is
+  refused `CDB_E_SECURITY` before any key is fetched; proven by `test_enclave_rotation_refuse_open`
+  (within-interval opens, overdue refused, warn never blocks) using the fault env's wall-clock seam.
+  **Deferred, tracked:**
+  - **G2 — refuse-writes (overdue response 2) not enforced.** An enclave has **no data-store write
+    path** at M27 (only create-time root/catalog writes), so there is no place to guard and no way to
+    prove the guard goes red; shipping it now would be an unproven guard (violates the testing mandate).
+    Lands with the enclave-store slice: guard the domain-write entry on a slot flag cached at open, with
+    a red→green test.
+  - **G4 — wrapped enclave keys** (resolve+unwrap the record's reference against the keystore via the
+    AES-KW from `fix_crypto-aes-kw-wrap`); blocked on #130 landing in `main`. Highest-value security gap.
+  - **G5 — wrong-key-through-`open_enclave` → SECURITY** not directly tested (tamper covered by
+    `test_enclave_page_tamper_fails_closed`); cheap add: corrupt both root pages, reopen, open → SECURITY,
+    slot not in use.
+  - **G6 — dropped-enclave open** refused in `db_open_enclave_catalog_in` but unreachable (no drop API);
+    tested when drop lands.
+  - **G7 — enclave directory-record mirror fall-back** not directly tested (shared `read_record` path).
 - **M27 Slices A+B+C done; wrapped keys and a grammar fix remain (`feat_m27-enclave-directory`,
   2026-12-15).** Slice A landed the enclave **directory record** (a kind-3 catalog object, spec 14.3.4):
   ID from the shared object counter, `cdb_catalog_create_enclave`/`get_enclave`, `cdb_db_create_enclave`

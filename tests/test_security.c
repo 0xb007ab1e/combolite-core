@@ -225,7 +225,7 @@ static void test_enclave_create_and_roundtrip(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_enc", &cfg, &h));
 
     /* Create an enclave; its ID is assigned from the shared counter (M27). */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
     TEST_ASSERT_TRUE(g_enc != 0u);
 
     /* Write encrypted data to the enclave */
@@ -283,7 +283,7 @@ static void test_enclave_root_pages(void)
     cfg.master_key_uri = "env://CDB_TEST_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
 
     /* Field 19 names two distinct, nonzero root pages (14.3.4). */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, g_enc, &rec));
@@ -340,7 +340,7 @@ static cdb_status enc_create_work(void)
     cfg.master_key_uri = "env://CDB_TEST_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     if ((s = cdb_db_open(&db, &env, "enccrash", &cfg, NULL)) != CDB_OK
-        || (s = cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc)) != CDB_OK)
+        || (s = cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc)) != CDB_OK)
         return s; /* db is left for the reboot, as the salt sweep does */
     return cdb_db_close(&db);
 }
@@ -417,7 +417,7 @@ static void test_enclave_open_from_record(void)
     cfg.master_key_uri = "env://CDB_TEST_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, NULL));
@@ -433,6 +433,45 @@ static void test_enclave_open_from_record(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* M27 Slice C (G1): per-enclave rotation enforcement at open (spec 12.4, 14.3.4).
+ * An overdue enclave whose response is "refuse to open" (3) is refused with
+ * CDB_E_SECURITY before any key is fetched; "warn" (1) never blocks the open, and
+ * an enclave within its interval opens normally. Expiry is computed from the
+ * record's timer against the (monotonic-backed, injectable) clock; the fault
+ * env's wall clock drives it, since each open reconciles the coord clock to wall. */
+static void test_enclave_rotation_refuse_open(void)
+{
+    cdb_header h = settings();
+    const uint64_t DAY = 86400000000000ULL;
+    uint64_t id_refuse = 0, id_warn = 0;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    /* Create at a fixed wall time, so each enclave's rotate_last is known. */
+    cdb_faultenv_set_time(&fe, 1, (int64_t)(1000u * DAY));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, &h));
+    /* 30-day interval, response 3 = refuse to open. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 30u * DAY, 3u, &id_refuse));
+    /* 30-day interval, response 1 = warn (never blocks the open). */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 30u * DAY, 1u, &id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Within the interval: both open. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_refuse));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* 31 days on, both are overdue: refuse-open is refused, warn still opens. */
+    cdb_faultenv_set_time(&fe, 1, (int64_t)(1031u * DAY));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, id_refuse));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
 /* ------------------------------------------------------------ Key Rotation */
 
 static void test_master_key_rotation(void)
@@ -442,7 +481,7 @@ static void test_master_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_mk", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
     TEST_ASSERT_EQUAL_INT(
@@ -470,7 +509,7 @@ static void test_enclave_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
 
     /* Initial write with version 1 */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
@@ -699,7 +738,7 @@ static void test_salt_needs_entropy_and_master_key(void)
     TEST_ASSERT_FALSE(db.has_salt);
     /* 42 is an arbitrary nonzero id so open reaches the salt check (not the
      * id==0 guard); both fail CDB_E_SECURITY because there is no master key. */
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
     TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, 42));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
@@ -1210,6 +1249,7 @@ int main(void)
     RUN_TEST(test_enclave_root_pages);
     RUN_TEST(test_enclave_create_crash_sweep);
     RUN_TEST(test_enclave_open_from_record);
+    RUN_TEST(test_enclave_rotation_refuse_open);
     RUN_TEST(test_master_key_rotation);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);

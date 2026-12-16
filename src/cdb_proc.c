@@ -972,7 +972,7 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         if (vm->regs[args[1]].type != CDB_TYPE_NULL) {
             kref = reg_to_cstr(&vm->regs[args[1]], kref_buf, sizeof(kref_buf));
         }
-        st = cdb_db_create_enclave(vm->db, kref, &eid);
+        st = cdb_db_create_enclave(vm->db, kref, 0u, 0u, &eid);
         if (out_val)
             cdb_eval_make_int(out_val, st == CDB_OK ? (int64_t)eid : (int64_t)st);
         break;

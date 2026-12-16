@@ -4417,7 +4417,8 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
     return s;
 }
 
-static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id);
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                       uint32_t rotate_overdue, uint64_t *out_enclave_id);
 
 /* ----------------------------------------- enclave root pages (spec 14.3.5) */
 
@@ -4553,11 +4554,12 @@ static inline void tx_note_nonjournaled(cdb_db *db)
         db->tx_nonjournaled_count++;
 }
 
-cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id)
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                 uint32_t rotate_overdue, uint64_t *out_enclave_id)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = db_create_enclave_in(db, key_ref, out_enclave_id);
+    r = db_create_enclave_in(db, key_ref, rotate_interval, rotate_overdue, out_enclave_id);
     cdb_db_unlock(db);
     return r;
 }
@@ -4568,7 +4570,8 @@ cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t *out_
  * slice -- the encrypted root pages) is written and committed, then the enclave
  * is opened in this session. The enclave's own catalog (its root pages, 14.3.5)
  * is created by a later slice; this slice writes the directory half. */
-static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t *out_enclave_id)
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                       uint32_t rotate_overdue, uint64_t *out_enclave_id)
 {
     unsigned i;
     int free_idx = -1;
@@ -4577,7 +4580,7 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     size_t ref_len;
     cdb_status s;
 
-    if (db == NULL || key_ref == NULL || out_enclave_id == NULL)
+    if (db == NULL || key_ref == NULL || out_enclave_id == NULL || rotate_overdue > 3u)
         return CDB_E_INVALID_ARG;
     ref_len = strlen(key_ref);
     if (ref_len == 0 || ref_len > CDB_ENCLAVE_KEYREF_MAX)
@@ -4631,7 +4634,8 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
      * commit flushes the dirty root pages with the record. */
     s = enclave_write_roots(db, new_id, commit_seq, &rp, &rm);
     if (s == CDB_OK)
-        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, 0, 0, now_ns, rp, rm, &new_id);
+        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, rotate_interval,
+                                       rotate_overdue, now_ns, rp, rm, &new_id);
     s = finish_archive_op(db, s);
     if (s != CDB_OK) {
         /* Nothing committed: discard the opened domain so a retry is clean. */
@@ -4645,6 +4649,52 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
 
 static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
 static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id);
+
+/* The enclave's effective rotation interval in ns: its own (field 20), or -- when
+ * 0 -- the database configuration's default (rotation_interval_days, 12.4), with
+ * the days->ns conversion overflow-guarded. 0 means no timer (never overdue). */
+static uint64_t enclave_rotation_interval_ns(cdb_db *db, const cdb_enclave_info *rec)
+{
+    const uint64_t NS_PER_DAY = 86400000000000ULL;
+    uint64_t days;
+    if (rec->rotate_interval != 0)
+        return rec->rotate_interval;
+    days = db->rotation_interval_days;
+    if (days == 0)
+        return 0;
+    return days > UINT64_MAX / NS_PER_DAY ? UINT64_MAX : days * NS_PER_DAY;
+}
+
+/* The enclave's effective overdue response (14.3.4): its own (field 20), or --
+ * when 0 -- the database policy mapped onto the 1 warn / 2 refuse-writes /
+ * 3 refuse-open scale. */
+static uint32_t enclave_overdue_response(const cdb_db *db, const cdb_enclave_info *rec)
+{
+    if (rec->rotate_overdue != 0)
+        return rec->rotate_overdue;
+    switch (db->rotation_policy) {
+    case CDB_ROTATION_REFUSE_OPEN:
+        return 3u;
+    case CDB_ROTATION_REFUSE_WRITES:
+        return 2u;
+    case CDB_ROTATION_WARN:
+    default:
+        return 1u;
+    }
+}
+
+/* Whether the enclave's key rotation is overdue: the environment's clock is past
+ * rotate_last by more than the effective interval (12.4). The coord clock is
+ * monotonic-backed, so a backward wall-clock jump cannot make this flap (14.4.4). */
+static int enclave_rotation_overdue(cdb_db *db, const cdb_enclave_info *rec)
+{
+    uint64_t iv = enclave_rotation_interval_ns(db, rec);
+    int64_t now = cdb_coord_clock(&db->coord);
+    uint64_t un = now > 0 ? (uint64_t)now : 0u;
+    if (iv == 0)
+        return 0;
+    return un > rec->rotate_last && (un - rec->rotate_last) > iv;
+}
 
 cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id)
 {
@@ -4683,6 +4733,11 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
         return s; /* CDB_E_NOT_FOUND: the ID is not an enclave */
     if (rec.flags & CDB_ENCLAVE_DROPPED)
         return CDB_E_NOT_FOUND; /* a dropped enclave is logically absent */
+
+    /* Rotation state is public and checked before any key is fetched (14.3.4):
+     * an overdue enclave whose response is "refuse to open" is not opened. */
+    if (enclave_overdue_response(db, &rec) == 3u && enclave_rotation_overdue(db, &rec))
+        return CDB_E_SECURITY;
 
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == enclave_id)

@@ -33,13 +33,16 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Changed
 
-- **`cdb_db_create_enclave` is now catalog-backed and assigns the ID (M27 Slice A, breaking).** It no
-  longer takes a caller-chosen `enclave_id`; the signature is
-  `cdb_db_create_enclave(db, key_ref, uint64_t *out_enclave_id)`. The call persists a directory record,
-  allocates the enclave's ID from the shared counter, returns it, and opens the enclave in the session.
-  `key_ref` is now **required** (the key must be resolvable on reopen, spec 12.3). The CMBQL
-  `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and the assigned ID returned; the
-  grammar update is a tracked F-C1c follow-up.
+- **`cdb_db_create_enclave` is now catalog-backed, assigns the ID, and takes a rotation policy (M27
+  Slices A/C, breaking).** It no longer takes a caller-chosen `enclave_id`; the signature is
+  `cdb_db_create_enclave(db, key_ref, rotate_interval, rotate_overdue, uint64_t *out_enclave_id)`. The
+  call persists a directory record, allocates the enclave's ID from the shared counter, returns it, and
+  opens the enclave in the session. `key_ref` is now **required** (the key must be resolvable on reopen,
+  spec 12.3). `rotate_interval` (nanoseconds; 0 = the database configuration's default) and
+  `rotate_overdue` (0 = the configuration's default, 1 warn, 2 refuse writes, 3 refuse open; spec
+  12.4/14.3.4) set the enclave's rotation policy in the record; `rotate_overdue > 3` is
+  `CDB_E_INVALID_ARG`. The CMBQL `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and
+  the assigned ID returned; the grammar update is a tracked F-C1c follow-up.
 - **`cdb_db_open_enclave` opens from the directory record and drops `key_ref` (M27 Slice C, breaking).**
   The signature is now `cdb_db_open_enclave(db, enclave_id)`: the directory record is the source of
   truth, so the caller supplies only the ID. Open resolves the record's **stored** current-version key
@@ -50,6 +53,15 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   domain_id, key_ref)`; callers that opened a raw attach-domain by a second handle now use it. The CMBQL
   `OPEN ENCLAVE <id> KEY …` statement's `KEY` clause is now ignored (the record's reference is resolved);
   the grammar drop joins the F-C1c follow-up.
+- **Per-enclave rotation enforcement at open (M27, spec 12.4/14.3.4).** `cdb_db_open_enclave` now
+  refuses to open an enclave whose key rotation is **overdue** and whose overdue response is
+  `3` (refuse-open): it returns `CDB_E_SECURITY` **before any key is fetched** (the rotation state is
+  public). Overdue is computed from the record's timer — `now - rotate_last > interval`, with the
+  interval defaulting to the database configuration (`rotation_interval_days`, days→ns, overflow-guarded)
+  and the overdue response defaulting to the database rotation policy. The clock is the coordinator's
+  monotonic-backed clock, so a backward wall-clock jump cannot flap the decision. Refuse-**writes** (`2`)
+  is not yet enforced: an enclave has no data-store write path at this milestone, so that guard is
+  deferred to the enclave-store slice (tracked) rather than shipped unprovable.
 
 ### Removed
 
