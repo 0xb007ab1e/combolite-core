@@ -112,11 +112,12 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
   `key_ref`)**: it reads the record, resolves the stored current-version reference, opens the domain,
   and **authenticates** the key against a root page (wrong key → `CDB_E_SECURITY`, nothing cached); a
   non-enclave or dropped ID is `CDB_E_NOT_FOUND`. Callers that opened a raw attach-domain by a second
-  handle moved to `cdb_db_enclave_attach`. **Remaining:** **wrapped enclave keys** — resolve + unwrap
-  the record's reference against the external keystore (AES-KW from `fix_crypto-aes-kw-wrap`) rather
-  than resolving a bare provider URI; **F-C1c grammar follow-up:** the CMBQL `CREATE ENCLAVE <id> KEY …`
-  `<id>` and `OPEN ENCLAVE <id> KEY …` `KEY` operands are now ignored (the catalog assigns/stores them)
-  — drop both from the strict-parser grammar.
+  handle moved to `cdb_db_enclave_attach`. The **F-C1c CMBQL grammar drop is DONE**: the strict
+  compiler takes one operand per enclave statement (`CREATE ENCLAVE KEY <key>` / `create_enclave(<key>)`
+  — ID assigned; `OPEN ENCLAVE <id>` / `open_enclave(<id>)` — key from the record), the mut handlers are
+  1-arg, and the old two-operand forms are rejected (verified by `test_compile_reject`). **Remaining:**
+  **wrapped enclave keys** — resolve + unwrap the record's reference against the external keystore
+  (AES-KW from `fix_crypto-aes-kw-wrap`) rather than resolving a bare provider URI (blocked on #130).
 - **Per-signer audit key registry (verify-on-read, deferred from #54 F5).** `cdb_audit_verify` binds
   signature verification to the **reader's** active identity key, so a chain signed by principal A is
   only verifiable by a reader holding A's public key. A durable per-signer public-key registry (map

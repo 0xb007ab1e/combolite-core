@@ -42,7 +42,7 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   `rotate_overdue` (0 = the configuration's default, 1 warn, 2 refuse writes, 3 refuse open; spec
   12.4/14.3.4) set the enclave's rotation policy in the record; `rotate_overdue > 3` is
   `CDB_E_INVALID_ARG`. The CMBQL `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and
-  the assigned ID returned; the grammar update is a tracked F-C1c follow-up.
+  the assigned ID returned (the CMBQL grammar now drops the operand — see below).
 - **`cdb_db_open_enclave` opens from the directory record and drops `key_ref` (M27 Slice C, breaking).**
   The signature is now `cdb_db_open_enclave(db, enclave_id)`: the directory record is the source of
   truth, so the caller supplies only the ID. Open resolves the record's **stored** current-version key
@@ -52,7 +52,14 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
   or names a dropped one. The low-level, catalog-free raw-domain path stays `cdb_db_enclave_attach(db,
   domain_id, key_ref)`; callers that opened a raw attach-domain by a second handle now use it. The CMBQL
   `OPEN ENCLAVE <id> KEY …` statement's `KEY` clause is now ignored (the record's reference is resolved);
-  the grammar drop joins the F-C1c follow-up.
+  the grammar drops the operand — see below.
+- **CMBQL enclave grammar drops the vestigial operands (M27 F-C1c, breaking syntax).** The strict
+  compiler now parses one operand per enclave statement, matching the C API: `CREATE ENCLAVE KEY
+  <key>` and `create_enclave(<key>)` (the ID is assigned from the shared counter), and `OPEN ENCLAVE
+  <id>` and `open_enclave(<id>)` (the key is resolved from the directory record). The old
+  two-operand forms (`CREATE ENCLAVE <id> KEY …`, `OPEN ENCLAVE <id> KEY …`, `create_enclave(id,
+  key)`, `open_enclave(id, key)`) are **rejected** — verified by `test_compile_reject` (the strict
+  grammar boundary). `ROTATE ENCLAVE <id> KEY <uri>` is unchanged (rotation names its new key).
 - **Per-enclave rotation enforcement at open (M27, spec 12.4/14.3.4).** `cdb_db_open_enclave` now
   refuses to open an enclave whose key rotation is **overdue** and whose overdue response is
   `3` (refuse-open): it returns `CDB_E_SECURITY` **before any key is fetched** (the rotation state is

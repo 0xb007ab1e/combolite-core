@@ -960,18 +960,16 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
         uint64_t eid = 0;
         char kref_buf[256];
         const char *kref = NULL;
-        if (argc < 2) {
+        if (argc < 1) {
             st = CDB_E_INVALID_ARG;
             break;
         }
         /* M27 (spec 14.3.4): the enclave ID is assigned from the shared object
-         * counter, not by the statement. args[0] (a requested id) is ignored;
-         * the allocated ID is returned. key_ref is now required (the key must be
-         * resolvable on reopen, 12.3). */
-        (void)reg_get_u64(&vm->regs[args[0]]);
-        if (vm->regs[args[1]].type != CDB_TYPE_NULL) {
-            kref = reg_to_cstr(&vm->regs[args[1]], kref_buf, sizeof(kref_buf));
-        }
+         * counter, not by the statement, so the only operand is the key
+         * reference (required: the key must be resolvable on reopen, 12.3). The
+         * allocated ID is returned. */
+        if (vm->regs[args[0]].type != CDB_TYPE_NULL)
+            kref = reg_to_cstr(&vm->regs[args[0]], kref_buf, sizeof(kref_buf));
         st = cdb_db_create_enclave(vm->db, kref, 0u, 0u, &eid);
         if (out_val)
             cdb_eval_make_int(out_val, st == CDB_OK ? (int64_t)eid : (int64_t)st);
@@ -980,13 +978,12 @@ static cdb_status proc_exec_mutation_core(cdb_proc_vm *vm, uint8_t op, uint8_t a
 
     case CDB_MUT_OPEN_ENCLAVE: {
         uint64_t eid = 0;
-        if (argc < 2) {
+        if (argc < 1) {
             st = CDB_E_INVALID_ARG;
             break;
         }
-        /* The enclave opens from its directory record (14.3.4): the statement's
-         * KEY reference (args[1]) is no longer consulted -- the record's stored
-         * reference is resolved. The grammar drop is a tracked F-C1c follow-up. */
+        /* The enclave opens from its directory record (14.3.4): the only operand
+         * is the ID; the record's stored key reference is resolved. */
         eid = reg_get_u64(&vm->regs[args[0]]);
         st = cdb_db_open_enclave(vm->db, eid);
         if (out_val)
