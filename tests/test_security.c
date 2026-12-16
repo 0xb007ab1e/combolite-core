@@ -472,6 +472,42 @@ static void test_enclave_rotation_refuse_open(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* M27 (G5): open fails closed when no root page authenticates (spec 14.3.5).
+ * Both root pages are corrupted, so the derived key authenticates neither: the
+ * open returns CDB_E_SECURITY and caches nothing (the enclave slot stays free). */
+static void test_enclave_open_wrong_root_fails_closed(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_info rec;
+    cdb_page_header bad;
+    unsigned i;
+    int cached = 0;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_badroot", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, g_enc, &rec));
+
+    /* Overwrite both root pages so neither decodes as an enclave root. */
+    memset(&bad, 0, sizeof bad);
+    bad.type = CDB_PAGE_TYPE_DATA_TEST;
+    bad.store_id = STORE;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, rec.root_primary, &bad, "x", 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, rec.root_mirror, &bad, "x", 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* The record still resolves the key, but no root page authenticates it. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_badroot", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, g_enc));
+    for (i = 0; i < sizeof(db.enclaves) / sizeof(db.enclaves[0]); i++)
+        if (db.enclaves[i].in_use && db.enclaves[i].enclave_id == g_enc)
+            cached = 1;
+    TEST_ASSERT_FALSE(cached); /* nothing cached on a failed open (14.3.5) */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
 /* ------------------------------------------------------------ Key Rotation */
 
 static void test_master_key_rotation(void)
@@ -1250,6 +1286,7 @@ int main(void)
     RUN_TEST(test_enclave_create_crash_sweep);
     RUN_TEST(test_enclave_open_from_record);
     RUN_TEST(test_enclave_rotation_refuse_open);
+    RUN_TEST(test_enclave_open_wrong_root_fails_closed);
     RUN_TEST(test_master_key_rotation);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);

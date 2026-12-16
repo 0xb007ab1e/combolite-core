@@ -92,9 +92,8 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
     a red→green test.
   - **G4 — wrapped enclave keys** (resolve+unwrap the record's reference against the keystore via the
     AES-KW from `fix_crypto-aes-kw-wrap`); blocked on #130 landing in `main`. Highest-value security gap.
-  - **G5 — wrong-key-through-`open_enclave` → SECURITY** not directly tested (tamper covered by
-    `test_enclave_page_tamper_fails_closed`); cheap add: corrupt both root pages, reopen, open → SECURITY,
-    slot not in use.
+  - **G5 — DONE.** `test_enclave_open_wrong_root_fails_closed`: both root pages corrupted, reopen,
+    `open_enclave` → `CDB_E_SECURITY` with the enclave slot left free (nothing cached, 14.3.5).
   - **G6 — dropped-enclave open** refused in `db_open_enclave_catalog_in` but unreachable (no drop API);
     tested when drop lands.
   - **G7 — enclave directory-record mirror fall-back** not directly tested (shared `read_record` path).
