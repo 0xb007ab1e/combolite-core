@@ -155,11 +155,12 @@ static void test_wrap_unwrap_and_failure(void)
 }
 
 /*
- * #15 regression: cdb_crypto_unwrap_key must validate its pointers BEFORE
- * forming nonce/tag/ciphertext offsets. A NULL wrapped_in previously had
- * +12 / +28 applied to it (UB: non-zero offset on a null pointer) before the
- * guard ran. This covers every branch of the NULL guard, so it is clean under
- * clang -fsanitize=undefined and keeps the guard at 100% branch coverage.
+ * #15 regression: cdb_crypto_unwrap_key must validate its pointers BEFORE using
+ * them. A NULL wrapped_in previously had an offset applied to it (UB: non-zero
+ * offset on a null pointer) before the guard ran; the AES-KW rewrite keeps the
+ * guard ahead of any use. This covers every branch of the NULL guard, so it is
+ * clean under clang -fsanitize=undefined and keeps the guard at 100% branch
+ * coverage.
  */
 static void test_unwrap_null_args_no_ub(void)
 {

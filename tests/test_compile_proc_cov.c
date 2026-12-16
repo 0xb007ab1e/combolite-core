@@ -74,8 +74,8 @@ static void test_maintenance_function_forms(void)
 
 static void test_admin_function_forms(void)
 {
-    ok("create_enclave(1, \"env://k\");");
-    ok("open_enclave(1, \"env://k\");");
+    ok("create_enclave(\"env://k\");");
+    ok("open_enclave(1);");
     ok("register_principal(1, 1, \"ab\");");
     ok("grant_role(1, 2, 3, 4);");
     ok("drop_trigger(\"t\");");

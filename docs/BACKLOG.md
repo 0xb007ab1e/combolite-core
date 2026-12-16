@@ -76,13 +76,55 @@ bounded/decompression-bomb-guarded read), mirroring the doc-body wiring.
   subkey derivation (distinct derived subkeys per purpose), and **CR3** `unwrap_key` caller wiring
   (route the fixed-nonce-free `cdb_crypto_unwrap_key`, above, into the real open/rotate paths). Pick
   up as their own milestone with design brought to the user.
+- **M27 gap-remediation pass — rotation enforcement (G1/G3 done; G2/G5/G6/G7 open)
+  (`feat_m27-enclave-directory`, 2026-12-15).** A gap analysis of Slices A–C against spec 12.8/14.3.4/
+  14.3.5 and the three tenets found seven gaps. Landed this pass: **G3** — `cdb_db_create_enclave` takes
+  `rotate_interval` (ns) + `rotate_overdue` (0 default / 1 warn / 2 refuse-writes / 3 refuse-open),
+  persisted in the record. **G1** — `cdb_db_open_enclave` enforces refuse-open: an overdue enclave
+  (`now - rotate_last > interval`, interval/overdue defaulting to the db config) with response 3 is
+  refused `CDB_E_SECURITY` before any key is fetched; proven by `test_enclave_rotation_refuse_open`
+  (within-interval opens, overdue refused, warn never blocks) using the fault env's wall-clock seam.
+  **Deferred, tracked:**
+  - **G2 — refuse-writes (overdue response 2) not enforced.** An enclave has **no data-store write
+    path** at M27 (only create-time root/catalog writes), so there is no place to guard and no way to
+    prove the guard goes red; shipping it now would be an unproven guard (violates the testing mandate).
+    Lands with the enclave-store slice: guard the domain-write entry on a slot flag cached at open, with
+    a red→green test.
+  - **G4 — wrapped enclave keys** (resolve+unwrap the record's reference against the keystore via the
+    AES-KW from `fix_crypto-aes-kw-wrap`); blocked on #130 landing in `main`. Highest-value security gap.
+  - **G5 — DONE.** `test_enclave_open_wrong_root_fails_closed`: both root pages corrupted, reopen,
+    `open_enclave` → `CDB_E_SECURITY` with the enclave slot left free (nothing cached, 14.3.5).
+  - **G6 — dropped-enclave open** refused in `db_open_enclave_catalog_in` but unreachable (no drop API);
+    tested when drop lands.
+  - **G7 — enclave directory-record mirror fall-back** not directly tested (shared `read_record` path).
+- **M27 Slices A+B+C done; wrapped keys and a grammar fix remain (`feat_m27-enclave-directory`,
+  2026-12-15).** Slice A landed the enclave **directory record** (a kind-3 catalog object, spec 14.3.4):
+  ID from the shared object counter, `cdb_catalog_create_enclave`/`get_enclave`, `cdb_db_create_enclave`
+  rewired to allocate + return the ID and persist the record, and `cdb_db_enclave_attach` as the raw
+  in-memory domain path. Slice B landed the **enclave root pages** (type 0x000A, spec 14.3.5):
+  `create_enclave` peeks the shared ID, opens the domain in memory, writes the two 128-byte root pages
+  encrypted under the enclave page subkey (all seven catalog roots 0 for the empty M27 enclave), and
+  names them in the record's field 19 — root pages and record land in **one archive commit**, with the
+  in-memory slot cleared on failure. `cdb_db_enclave_root_read` follows field 19 with a primary→mirror
+  fall-back and validates magic/version/domain; held to a **dedicated crash sweep**
+  (`test_enclave_create_crash_sweep`, 84 crash points × 6 modes/tears, all-or-nothing, REORDER
+  included). Slice C made `cdb_db_open_enclave(db, enclave_id)` **catalog-backed (breaking: drops
+  `key_ref`)**: it reads the record, resolves the stored current-version reference, opens the domain,
+  and **authenticates** the key against a root page (wrong key → `CDB_E_SECURITY`, nothing cached); a
+  non-enclave or dropped ID is `CDB_E_NOT_FOUND`. Callers that opened a raw attach-domain by a second
+  handle moved to `cdb_db_enclave_attach`. The **F-C1c CMBQL grammar drop is DONE**: the strict
+  compiler takes one operand per enclave statement (`CREATE ENCLAVE KEY <key>` / `create_enclave(<key>)`
+  — ID assigned; `OPEN ENCLAVE <id>` / `open_enclave(<id>)` — key from the record), the mut handlers are
+  1-arg, and the old two-operand forms are rejected (verified by `test_compile_reject`). **Remaining:**
+  **wrapped enclave keys** — resolve + unwrap the record's reference against the external keystore
+  (AES-KW from `fix_crypto-aes-kw-wrap`) rather than resolving a bare provider URI (blocked on #130).
 - **Per-signer audit key registry (verify-on-read, deferred from #54 F5).** `cdb_audit_verify` binds
   signature verification to the **reader's** active identity key, so a chain signed by principal A is
   only verifiable by a reader holding A's public key. A durable per-signer public-key registry (map
   `principal_id` → public key, written when an identity signs) would let any reader verify any
   signer's events. Noted in `src/cdb_audit.c`; out of scope for #54 (no read-path format change this
   run).
-- **Key wrapping reuses one AES-GCM nonce (security, found 2026-11-05).** `cdb_crypto_wrap_key` (`src/cdb_crypto.c`) wrapped every enclave key under the master key with AES-256-GCM and the same fixed nonce (track `WRAP`, sequence 1). Under one master key, two wrapped keys then shared a nonce: their XOR leaks, and GCM's authentication key can be recovered, so wrapped keys could be forged. *Exposure when found:* none on disk — the only caller, `cdb_db_rotate_master_key`, wrapped each open enclave's key to check it and wiped the result; nothing stored a wrapped key yet. *Fixed on `fix_crypto-wrap-nonce`:* each wrap now draws a fresh random nonce and stores it with the ciphertext — `CDB_WRAPPED_KEY_SIZE` grew to nonce (12) ∥ tag (16) ∥ ciphertext (32), and `cdb_crypto_unwrap_key` reads the stored nonce back. One master key never reuses a `(key, nonce)` pair, so the wrap is safe to persist at M27. Held to a committed regression test. (advisory GHSA-2xx7-85rc-w3q8, CWE-323) *Still open (optional):* a nonce-free deterministic key wrap (AES Key Wrap, RFC 3394/5649, NIST SP 800-38F, in mbedTLS as `nist_kw`) as defence-in-depth, which would drop reliance on nonce randomness entirely before M27 keystores land.
+- **Key wrapping reuses one AES-GCM nonce (security, found 2026-11-05).** `cdb_crypto_wrap_key` (`src/cdb_crypto.c`) wrapped every enclave key under the master key with AES-256-GCM and the same fixed nonce (track `WRAP`, sequence 1). Under one master key, two wrapped keys then shared a nonce: their XOR leaks, and GCM's authentication key can be recovered, so wrapped keys could be forged. *Exposure when found:* none on disk — the only caller, `cdb_db_rotate_master_key`, wrapped each open enclave's key to check it and wiped the result; nothing stored a wrapped key yet. *Fixed on `fix_crypto-wrap-nonce`:* each wrap now draws a fresh random nonce and stores it with the ciphertext — `CDB_WRAPPED_KEY_SIZE` grew to nonce (12) ∥ tag (16) ∥ ciphertext (32), and `cdb_crypto_unwrap_key` reads the stored nonce back. One master key never reuses a `(key, nonce)` pair, so the wrap is safe to persist at M27. Held to a committed regression test. (advisory GHSA-2xx7-85rc-w3q8, CWE-323) *Done on `fix_crypto-aes-kw-wrap` (2026-12-15, M27 prerequisite):* the random-nonce GCM wrap was replaced by **deterministic AES Key Wrap** (NIST SP 800-38F "KW", RFC 3394, mbedTLS `nist_kw`). `CDB_WRAPPED_KEY_SIZE` is now 40 (32 wrapped bytes ∥ 8-byte ICV), nonce-free — reliance on nonce randomness is dropped entirely before M27 keystores land, and `cdb_crypto_wrap_key_env` is removed (KW needs no RNG). Held to an RFC 3394 §4.6 known-answer test + a determinism test (both red on the pre-fix wrap); unwrap fails closed on ICV mismatch.
 - **Two processes creating the same new database at once.** Creating the archive is not claimed through the coordinators (they live in the working directory, which needs the archive's database ID). The environment has no exclusive create. Rare, but possible.
 - **A process can create only 21,504 entries between reconciliations (found by the demo, 2026-11-04).** Entry IDs come in claimed blocks of `CDB_COORD_ID_BLOCK` (1,024), and a coordinator slot holds at most `CDB_COORD_MAX_BLOCKS` (21) of them, across all stores. A used-up block is released only by `prune_held_blocks`, once reconciliation has recorded its store's `next_entry_id` in the catalog, and nothing reconciles by volume. So a long ingest in one process stops after 21 × 1,024 new entries, and every insert then fails with `CDB_E_OVERFLOW`, which reads like a too-large row. Rebuilding GutenFree's catalog hit it at row 21,504 of 79,875 (the old database had been filled before M19 or over several sessions). A partly used block was never released at all, so one entry in each of 21 stores stopped a session too. *Fixed on `fix_coord-id-blocks`:* `cdb_tx_commit` reconciles once more than half the blocks are held and gives back the unused rest of each block the catalog now covers (`release_held_blocks`); a single transaction that needs more than 21 blocks fails with `CDB_E_OUT_OF_BUDGET`. `tests/test_idblocks.c` covers both. *Still open:* one transaction is still limited to 21 blocks (21,504 new entries across its stores); recording held IDs as ranges (store, first, end) would lift that, but changes the coordinator slot format (spec 14.5).
 - **Prepared-transaction collision wait and coordinator caps (#42, audit item, 2026-11-23).** Three real fixes plus a documented cap and a sweep of deferred limits.

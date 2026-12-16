@@ -111,13 +111,13 @@ hand-rolled:
 Nonces are **deterministic** (built from a track ID and a sequence number, not an
 RNG); per-session random salts keep forks and restored backups from reusing nonces.
 
-**Honest caveat (do not overstate confidentiality):** `cdb_crypto_wrap_key`
-currently uses a *fixed* AES-GCM nonce under the master key. No wrapped keys are
-written to disk in current milestone builds, and full remediation via AES Key Wrap
-(RFC 3394 / NIST SP 800-38F) is scheduled for M27 before encrypted keystores land —
-this is tracked in the README "Known Issues" and `docs/BACKLOG.md`. Also note that
-RBAC runs inside the application's own process: **confidentiality comes from keys,
-not from RBAC** — a hostile process that already holds a key can bypass policy
+**Key wrapping:** `cdb_crypto_wrap_key` uses **deterministic AES Key Wrap**
+(NIST SP 800-38F "KW", RFC 3394) under the master key — nonce-free, so there is no
+nonce to reuse (the earlier fixed-nonce AES-GCM wrap, GHSA-2xx7-85rc-w3q8, was first
+replaced by a per-wrap random nonce and then superseded by AES-KW before encrypted
+keystores land at M27). Also note that RBAC runs inside the application's own
+process: **confidentiality comes from keys, not from RBAC** — a hostile process that
+already holds a key can bypass policy
 checks. See [`docs/spec/12-security.md`](spec/12-security.md) for the full model.
 
 ---

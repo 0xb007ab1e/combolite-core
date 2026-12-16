@@ -490,7 +490,7 @@ static void test_db_blob_enclave(void)
     size_t bytes_read = 0;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "test_b_enc", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, enclave_id, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, enclave_id, "env://CDB_TEST_ENC"));
 
     /* Write blob to enclave store */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_begin(&db, enclave_id, scratch_buf, &writer));

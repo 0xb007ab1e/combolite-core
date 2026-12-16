@@ -827,17 +827,65 @@ cdb_status cdb_db_reclaim(cdb_db *db, uint64_t *pages_freed, uint64_t *nibblets_
 cdb_status cdb_db_scrub(cdb_db *db, uint64_t budget, int *pass_done);
 
 /* Security, enclaves, and key rotation (spec 12). */
-cdb_status cdb_db_create_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref);
-cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+/* Creates an enclave (an encryption domain, spec 12.8): writes a public
+ * directory record whose ID is assigned from the shared object counter
+ * (14.3.4) and committed, resolves key_ref to the enclave key, and opens it in
+ * this session. *out_enclave_id receives the new ID. key_ref is required (the
+ * key lives in the keystore, 12.3, so it is resolvable on reopen) and at most
+ * CDB_ENCLAVE_KEYREF_MAX bytes. rotate_interval (nanoseconds; 0 = the database
+ * configuration's default) and rotate_overdue (0 = the configuration's default,
+ * 1 warn, 2 refuse writes to the domain, 3 refuse to open it; spec 12.4/14.3.4)
+ * set the enclave's rotation policy, recorded in the directory record.
+ * CDB_E_INVALID_ARG for rotate_overdue > 3; CDB_E_SECURITY without a master key +
+ * salt; CDB_E_STATE inside a transaction (a directory record is a catalog
+ * change). */
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                 uint32_t rotate_overdue, uint64_t *out_enclave_id);
+/* Opens an existing enclave from its directory record (spec 14.3.4, 14.3.5): the
+ * record is the source of truth, so the caller supplies only the ID. The record's
+ * current-version key reference is resolved (never a caller-supplied one), the
+ * domain is opened, and the key is authenticated by reading a root page. A key
+ * that does not authenticate the root page is the wrong key: the open fails
+ * CDB_E_SECURITY and nothing is cached. CDB_E_NOT_FOUND for an ID that is not an
+ * enclave or that names a dropped one; CDB_E_SECURITY without a master key + salt.
+ * The raw, catalog-free domain path is cdb_db_enclave_attach. */
+cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id);
+/* Low-level raw encryption-domain activation (spec 12.1, 14.2.8): resolves
+ * key_ref and opens domain_id in memory, with NO catalog directory record and
+ * NO page allocation. The caller chooses the ID. For the pager/salt layer and
+ * internal callers that address domains directly, below the enclave catalog;
+ * a persistent enclave is made with cdb_db_create_enclave. */
+cdb_status cdb_db_enclave_attach(cdb_db *db, uint64_t domain_id, const char *key_ref);
+
+/* The decoded payload of an enclave root page (spec 14.3.5). A root that is 0
+ * does not exist yet; at M27 an enclave's catalog is empty, so all are 0. */
+typedef struct cdb_enclave_root {
+    uint64_t domain_id;   /* must equal the enclave's ID */
+    uint64_t commit_seq;  /* the archive commit that wrote this version */
+    uint64_t body_root;   /* the domain catalog's primary B+tree root */
+    uint64_t mirror_root; /* its mirror (spec 3.5) */
+    uint64_t schema_root; /* schema history */
+    uint64_t quick_root;  /* quick-query index (derived, 4.8) */
+    uint64_t dedup_root;  /* the domain's own dedup index (1.6) */
+    uint64_t audit_root;  /* the domain's own hash-chained audit series (12.7) */
+    uint64_t nib_root;    /* the domain's own nibblet free-space (14.18.3) */
+} cdb_enclave_root;
+
+/* Reads and validates an open enclave's root page (spec 14.3.5): follows the
+ * directory record's field 19 to the primary root page, falling back to the
+ * mirror, and checks the magic, format version and domain ID. The enclave must
+ * be open (its page subkey decrypts the page). CDB_E_NOT_FOUND when the enclave
+ * or its root pages do not exist; CDB_E_CORRUPT when both copies are bad. */
+cdb_status cdb_db_enclave_root_read(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out);
 cdb_status cdb_db_rotate_master_key(cdb_db *db, const char *new_master_key_uri);
 cdb_status cdb_db_rotate_enclave_key(cdb_db *db, uint64_t enclave_id,
                                      const char *new_enclave_key_uri);
 cdb_status cdb_db_check_key_rotation(cdb_db *db);
 
-/* Read counterpart to cdb_crypto_wrap_key_env (audit #72, CR3): unwraps a
- * stored nonce||tag||ciphertext wrapped enclave key under master_key. Fails
- * closed (CDB_E_SECURITY) on any auth/tag failure and writes no key bytes to
- * enclave_key_out on failure. Internal (not part of the public ABI); exposed
+/* Read counterpart to cdb_crypto_wrap_key (audit #72, CR3): unwraps a stored
+ * AES Key Wrap blob (wrapped material || ICV, SP 800-38F) under master_key.
+ * Fails closed (CDB_E_SECURITY) on any ICV/auth failure and writes no key bytes
+ * to enclave_key_out on failure. Internal (not part of the public ABI); exposed
  * here so the keystore read path and its red->green tests can reach it. */
 cdb_status db_enclave_unwrap_stored_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                         const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],

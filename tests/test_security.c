@@ -15,7 +15,16 @@
 #define PAGE_LOG2 9u
 #define PAGE (1u << PAGE_LOG2)
 #define NODES 16u
-#define STORE 1u
+/* Public store id. Kept high so it can never equal a counter-allocated enclave
+ * ID (M27: enclaves are catalog objects whose IDs start at 1). */
+#define STORE 1000u
+/* Lifecycle tests use the real catalog-backed cdb_db_create_enclave, which
+ * allocates catalog pages in the low-lid range. Their hand-placed enclave pages
+ * sit at ENC_LID (above that range, below KV_PAGES) so they never collide. */
+#define ENC_LID 100u
+/* Pager/salt-layer tests use a raw in-memory domain (no catalog record), so
+ * their hand-placed low lids are safe. This is the domain id they attach. */
+#define SALT_DOMAIN 42u
 
 static uint8_t env_arena[CDB_FAULTENV_MAX_FILES * 3u * FCAP];
 static cdb_fault_record env_records[CDB_FAULTENV_MAX_FILES * 4096u];
@@ -32,6 +41,11 @@ static uint8_t cat_page[PAGE];
 static uint8_t page[PAGE];
 static cdb_db_config cfg;
 static cdb_db db;
+/* The enclave ID the current test created (0 = none yet). M27: the catalog
+ * assigns it from the shared object counter, so the test captures it rather
+ * than choosing it. The apply hook below tags a page as enclave-domain when its
+ * store id equals this. Reset per test in setUp. */
+static uint64_t g_enc;
 
 #define KV_PAGES 128u
 
@@ -52,7 +66,9 @@ static cdb_status kv_apply(void *ctx, cdb_pager *p, const cdb_delta *d)
     memset(&t, 0, sizeof t);
     t.type = CDB_PAGE_TYPE_DATA_TEST;
     t.store_id = d->store_id;
-    t.domain_id = d->store_id >= 42u ? d->store_id : 0u; /* stores from 42 are enclaves */
+    /* The enclave the test created owns its own store id as its domain; every
+     * other store is public (domain 0). */
+    t.domain_id = (g_enc != 0u && d->store_id == g_enc) ? d->store_id : 0u;
     return cdb_pager_write(p, d->entry_id, &t, d->data, d->len);
 }
 
@@ -81,6 +97,7 @@ static void init_env(void)
 
 void setUp(void)
 {
+    g_enc = 0u;
     init_env();
     memset(&cfg, 0, sizeof cfg);
     cfg.pager.arena = arena;
@@ -207,21 +224,20 @@ static void test_enclave_create_and_roundtrip(void)
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_enc", &cfg, &h));
 
-    /* Create enclave 42 */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    /* Create an enclave; its ID is assigned from the shared counter (M27). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_TRUE(g_enc != 0u);
 
-    /* Duplicate create fails */
-    TEST_ASSERT_EQUAL_INT(CDB_E_EXISTS, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
-
-    /* Write encrypted data to enclave 42 */
+    /* Write encrypted data to the enclave */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, 42, 1, CDB_OP_REPLACE, "enclave_payload", 15));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "enclave_payload", 15));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
 
     /* Read back within session */
     {
         cdb_page_header ph;
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, 1, page, &ph));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
         TEST_ASSERT_EQUAL_INT(15, ph.payload_len);
         TEST_ASSERT_EQUAL_MEMORY("enclave_payload", page + cdb_page_payload_offset(db.pager.fmt), 15);
     }
@@ -234,20 +250,261 @@ static void test_enclave_create_and_roundtrip(void)
     /* Before opening enclave, reading page fails with CDB_E_SECURITY */
     {
         cdb_page_header ph;
-        TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_pager_read(&db.pager, 1, page, &ph));
+        TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
     }
 
-    /* Open enclave 42 with key */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    /* Open the enclave with its key */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
 
     /* Now reading page succeeds and is decrypted */
     {
         cdb_page_header ph;
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, 1, page, &ph));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
         TEST_ASSERT_EQUAL_INT(15, ph.payload_len);
         TEST_ASSERT_EQUAL_MEMORY("enclave_payload", page + cdb_page_payload_offset(db.pager.fmt), 15);
     }
 
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* M27 Slice B: creating an enclave writes its two root pages (type 0x000A,
+ * encrypted under the enclave's page subkey) and names them in the directory
+ * record's field 19, in one archive commit. The root decodes and validates, the
+ * mirror serves when the primary is corrupt, and both survive a reopen. The
+ * enclave's catalog is empty at M27, so every catalog root reads back as 0. */
+static void test_enclave_root_pages(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_root root;
+    cdb_enclave_info rec;
+    cdb_page_header bad;
+    uint64_t primary;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+
+    /* Field 19 names two distinct, nonzero root pages (14.3.4). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, g_enc, &rec));
+    TEST_ASSERT_TRUE(rec.root_primary != 0 && rec.root_mirror != 0);
+    TEST_ASSERT_TRUE(rec.root_primary != rec.root_mirror);
+    primary = rec.root_primary;
+
+    /* The root decodes and validates; the domain matches and the catalog is empty. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    TEST_ASSERT_TRUE(root.commit_seq > 0u);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.body_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.mirror_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.audit_root);
+    TEST_ASSERT_EQUAL_UINT64(0u, root.nib_root);
+
+    /* Corrupt the primary root page (overwrite it with a public page): the
+     * mirror then serves the read (14.3.5 fall-back). */
+    memset(&bad, 0, sizeof bad);
+    bad.type = CDB_PAGE_TYPE_DATA_TEST;
+    bad.store_id = STORE;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, primary, &bad, "junk", 4));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* The root pages persist across a reopen (read after reopening the enclave). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_root", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* M27 Slice B crash sweep: creating an enclave is a new multi-page write
+ * sequence -- two root pages plus the directory record, in one archive commit.
+ * The baseline file exists with no enclave; the workload opens it and creates
+ * one. Recovery after a crash at any point must be all-or-nothing: either the
+ * directory record and both decodable root pages are present, or no enclave is. */
+static void enc_create_setup(void)
+{
+    cdb_header hh = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status enc_create_work(void)
+{
+    cdb_status s;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    if ((s = cdb_db_open(&db, &env, "enccrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc)) != CDB_OK)
+        return s; /* db is left for the reboot, as the salt sweep does */
+    return cdb_db_close(&db);
+}
+
+static void enc_create_check(void)
+{
+    cdb_enclave_info rec;
+    cdb_enclave_root root;
+    cdb_status s;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccrash", &cfg, NULL));
+    /* The enclave is the file's first object, so its ID is deterministically 1. */
+    s = cdb_catalog_get_enclave(&db.catalog, 1u, &rec);
+    TEST_ASSERT_TRUE(s == CDB_OK || s == CDB_E_NOT_FOUND);
+    if (s == CDB_OK) {
+        TEST_ASSERT_TRUE(rec.root_primary != 0 && rec.root_mirror != 0);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 1u));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, 1u, &root));
+        TEST_ASSERT_EQUAL_UINT64(1u, root.domain_id);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_create_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    enc_create_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, enc_create_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave create crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    enc_create_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                enc_create_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, enc_create_work());
+                cdb_faultenv_reboot(&fe);
+                enc_create_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
+/* M27 Slice C: cdb_db_open_enclave opens from the directory record (spec 14.3.4,
+ * 14.3.5). The caller gives only the ID; the record's stored key reference is
+ * resolved (no caller reference), and the derived key is authenticated against a
+ * root page. An ID that is not an enclave is refused. */
+static void test_enclave_open_from_record(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_root root;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_openrec", &cfg, NULL));
+    /* An ID that is not an enclave is refused before any key work (14.3.4). */
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_db_open_enclave(&db, 999u));
+    /* No caller key reference: the record's stored reference is resolved, and a
+     * root page authenticates the derived key (14.3.5). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_root_read(&db, g_enc, &root));
+    TEST_ASSERT_EQUAL_UINT64(g_enc, root.domain_id);
+    /* Idempotent: re-opening an already-open enclave succeeds. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* M27 Slice C (G1): per-enclave rotation enforcement at open (spec 12.4, 14.3.4).
+ * An overdue enclave whose response is "refuse to open" (3) is refused with
+ * CDB_E_SECURITY before any key is fetched; "warn" (1) never blocks the open, and
+ * an enclave within its interval opens normally. Expiry is computed from the
+ * record's timer against the (monotonic-backed, injectable) clock; the fault
+ * env's wall clock drives it, since each open reconciles the coord clock to wall. */
+static void test_enclave_rotation_refuse_open(void)
+{
+    cdb_header h = settings();
+    const uint64_t DAY = 86400000000000ULL;
+    uint64_t id_refuse = 0, id_warn = 0;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    /* Create at a fixed wall time, so each enclave's rotate_last is known. */
+    cdb_faultenv_set_time(&fe, 1, (int64_t)(1000u * DAY));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, &h));
+    /* 30-day interval, response 3 = refuse to open. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 30u * DAY, 3u, &id_refuse));
+    /* 30-day interval, response 1 = warn (never blocks the open). */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 30u * DAY, 1u, &id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Within the interval: both open. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_refuse));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* 31 days on, both are overdue: refuse-open is refused, warn still opens. */
+    cdb_faultenv_set_time(&fe, 1, (int64_t)(1031u * DAY));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, id_refuse));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, id_warn));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* M27 (G5): open fails closed when no root page authenticates (spec 14.3.5).
+ * Both root pages are corrupted, so the derived key authenticates neither: the
+ * open returns CDB_E_SECURITY and caches nothing (the enclave slot stays free). */
+static void test_enclave_open_wrong_root_fails_closed(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_info rec;
+    cdb_page_header bad;
+    unsigned i;
+    int cached = 0;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_badroot", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, g_enc, &rec));
+
+    /* Overwrite both root pages so neither decodes as an enclave root. */
+    memset(&bad, 0, sizeof bad);
+    bad.type = CDB_PAGE_TYPE_DATA_TEST;
+    bad.store_id = STORE;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, rec.root_primary, &bad, "x", 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_write(&db.pager, rec.root_mirror, &bad, "x", 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* The record still resolves the key, but no root page authenticates it. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_badroot", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, g_enc));
+    for (i = 0; i < sizeof(db.enclaves) / sizeof(db.enclaves[0]); i++)
+        if (db.enclaves[i].in_use && db.enclaves[i].enclave_id == g_enc)
+            cached = 1;
+    TEST_ASSERT_FALSE(cached); /* nothing cached on a failed open (14.3.5) */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -260,10 +517,11 @@ static void test_master_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_mk", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, 42, 1, CDB_OP_REPLACE, "persistent_data", 15));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "persistent_data", 15));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
 
     /* Rotate master key to CDB_TEST_MK_NEW */
@@ -272,7 +530,7 @@ static void test_master_key_rotation(void)
     /* Verify enclave data remains readable under rotated master key */
     {
         cdb_page_header ph;
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, 1, page, &ph));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
         TEST_ASSERT_EQUAL_INT(15, ph.payload_len);
         TEST_ASSERT_EQUAL_MEMORY("persistent_data", page + cdb_page_payload_offset(db.pager.fmt), 15);
     }
@@ -287,26 +545,27 @@ static void test_enclave_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_enc", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
 
     /* Initial write with version 1 */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, 42, 1, CDB_OP_REPLACE, "v1_payload", 10));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "v1_payload", 10));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
 
     /* Rotate enclave key to version 2 */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, 42, "env://CDB_TEST_ENC_V2"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, g_enc, "env://CDB_TEST_ENC_V2"));
     TEST_ASSERT_EQUAL_INT(2, db.enclaves[0].key_version);
 
     /* Write new data with version 2 */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, 42, 2, CDB_OP_REPLACE, "v2_payload", 10));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_tx_put(&db, g_enc, ENC_LID + 1u, CDB_OP_REPLACE, "v2_payload", 10));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
 
     /* Read back v2 */
     {
         cdb_page_header ph;
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, 2, page, &ph));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID + 1u, page, &ph));
         TEST_ASSERT_EQUAL_INT(10, ph.payload_len);
         TEST_ASSERT_EQUAL_MEMORY("v2_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
     }
@@ -408,10 +667,13 @@ static void enc_open(const char *name, const cdb_header *h)
     cfg.master_key_uri = "env://CDB_TEST_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, name, &cfg, h));
-    if (h != NULL)
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
-    else
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    /* Raw in-memory domain: no catalog record, no page allocation, so this
+     * test's hand-placed page lids never collide with catalog pages. The
+     * fresh-create (h != NULL) and reopen (h == NULL) cases are identical --
+     * attach just (re)derives the domain's subkeys in memory. */
+    (void)h;
+    g_enc = SALT_DOMAIN;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, g_enc, "env://CDB_TEST_ENC"));
 }
 
 static cdb_status put_text(uint64_t store, uint64_t entry, const char *text)
@@ -462,7 +724,7 @@ static void test_session_salts(void)
     TEST_ASSERT_TRUE(memcmp(db.session_salt, zero, 16) != 0);
     TEST_ASSERT_EQUAL_MEMORY(db.session_salt, db.journal.hdr.salt, 16);
     memcpy(first, db.session_salt, 16);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 1, "first"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 1, "first"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(STORE, 3, "public"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
     TEST_ASSERT_EQUAL_UINT(1, db.salt_count);
@@ -478,7 +740,7 @@ static void test_session_salts(void)
     TEST_ASSERT_EQUAL_MEMORY(db.session_salt, db.journal.hdr.salt, 16);
     TEST_ASSERT_EQUAL_UINT(1, db.salt_count);
     expect_text(1, "first"); /* under the first session's salt */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 2, "second"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 2, "second"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
     TEST_ASSERT_EQUAL_UINT(2, db.salt_count);
     TEST_ASSERT_EQUAL_UINT16(2, salt_index_of(2));
@@ -510,8 +772,10 @@ static void test_salt_needs_entropy_and_master_key(void)
     cfg.master_key_uri = NULL;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &plain, "noentropy", &cfg, &h));
     TEST_ASSERT_FALSE(db.has_salt);
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, 42, "env://CDB_TEST_ENC"));
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, 42, "env://CDB_TEST_ENC"));
+    /* 42 is an arbitrary nonzero id so open reaches the salt check (not the
+     * id==0 guard); both fail CDB_E_SECURITY because there is no master key. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_open_enclave(&db, 42));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -525,15 +789,15 @@ static void test_scrub_prunes_salts(void)
     uint64_t pass_start;
 
     enc_open("prune", &h);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 1, "s1"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 1, "s1"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
     enc_open("prune", NULL);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 2, "s2"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 2, "s2"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 
     enc_open("prune", NULL);
     TEST_ASSERT_EQUAL_UINT(2, db.salt_count);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 1, "s3 one"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 1, "s3 one"));
     /* Not reconciled yet: page 1's new version hides its committed one,
      * still under salt 1, so a pass now marks nothing. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_scrub(&db, UINT64_MAX, &done));
@@ -559,7 +823,7 @@ static void test_scrub_prunes_salts(void)
 
     /* Rewriting salt 2's page makes it a candidate on the next pass; a page
      * written under it after the pass began would have saved it. */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 2, "s3 two"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 2, "s3 two"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
     check_salts();
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db)); /* the close's commit prunes */
@@ -567,7 +831,7 @@ static void test_scrub_prunes_salts(void)
     enc_open("prune", NULL);
     TEST_ASSERT_EQUAL_UINT(1, db.salt_count);
     TEST_ASSERT_EQUAL_UINT16(3, db.salts[0].index);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 4, "s4"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 4, "s4"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
     TEST_ASSERT_EQUAL_UINT16(1, salt_index_of(4)); /* the lowest free index */
     expect_text(1, "s3 one");
@@ -589,13 +853,13 @@ static void salt_sweep_setup(void)
     enc_open("sweep", &h);
     for (i = 1; i <= 50; i++) {
         snprintf(v, sizeof v, "a%u", i);
-        TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(i <= 30 ? STORE : 42, i, v));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(i <= 30 ? STORE : g_enc, i, v));
     }
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
     enc_open("sweep", NULL);
     for (i = 31; i <= 50; i++) {
         snprintf(v, sizeof v, "b%u", i);
-        TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, i, v));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, i, v));
     }
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_FULL));
     for (i = 1; i <= 30; i++)
@@ -617,7 +881,7 @@ static cdb_status salt_sweep_work(uint64_t *moved)
     cfg.master_key_uri = "env://CDB_TEST_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     if ((s = cdb_db_open(&db, &env, "sweep", &cfg, NULL)) != CDB_OK
-        || (s = cdb_db_open_enclave(&db, 42, "env://CDB_TEST_ENC")) != CDB_OK
+        || (s = cdb_db_enclave_attach(&db, g_enc, "env://CDB_TEST_ENC")) != CDB_OK
         || (s = cdb_db_scrub(&db, UINT64_MAX, &done)) != CDB_OK
         || (s = put_text(STORE, 70, "pruned")) != CDB_OK
         || (s = cdb_db_reconcile(&db)) != CDB_OK
@@ -646,7 +910,7 @@ static void salt_sweep_check(void)
     if (s == CDB_OK)
         expect_text(70, "pruned");
     TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_pager_read(&db.pager, 1, page, &ph));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(42, 60, "later"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, put_text(g_enc, 60, "later"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
     enc_open("sweep", NULL);
     expect_text(60, "later");
@@ -1018,6 +1282,11 @@ int main(void)
     RUN_TEST(test_key_provider_file_refusal);
     RUN_TEST(test_tamper_evident_governance_mode);
     RUN_TEST(test_enclave_create_and_roundtrip);
+    RUN_TEST(test_enclave_root_pages);
+    RUN_TEST(test_enclave_create_crash_sweep);
+    RUN_TEST(test_enclave_open_from_record);
+    RUN_TEST(test_enclave_rotation_refuse_open);
+    RUN_TEST(test_enclave_open_wrong_root_fails_closed);
     RUN_TEST(test_master_key_rotation);
     RUN_TEST(test_enclave_key_rotation);
     RUN_TEST(test_rotation_timer_policies);

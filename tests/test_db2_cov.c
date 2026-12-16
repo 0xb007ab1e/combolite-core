@@ -414,8 +414,10 @@ static void test_enclave_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enc2a", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
-    TEST_ASSERT_EQUAL_INT(CDB_E_EXISTS, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    /* Re-attaching the same domain is idempotent: it re-derives the subkeys in
+     * place and returns OK (a raw domain has no catalog uniqueness check). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 1, "v1"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, ENCLAVE, "env://CDB_T2_ENC2"));
@@ -439,7 +441,7 @@ static void test_master_key_rotation(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enc2b", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 1, "v1"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_master_key(&db, "env://CDB_T2_MK_NEW"));
     TEST_ASSERT_TRUE(page_is(1, "v1"));
@@ -452,7 +454,7 @@ static void test_master_key_rotation(void)
         cdb_page_header ph;
         TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_pager_read(&db.pager, 1, page, &ph));
     }
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
     TEST_ASSERT_TRUE(page_is(1, "v1"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
@@ -491,7 +493,7 @@ static void test_scrub_pass_and_prune(void)
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "scrub2", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 1, "s1"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(STORE, 2, "pub")); /* a public page too */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
@@ -505,7 +507,7 @@ static void test_scrub_pass_and_prune(void)
     /* A second session draws a second salt; a page-at-a-time pass still
      * completes, driving the resume branch of db_scrub_in. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "scrub2", &cfg, NULL));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, ENCLAVE, "env://CDB_T2_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_T2_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 3, "s2"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&db));
     done = 0;

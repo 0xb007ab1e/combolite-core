@@ -3262,40 +3262,37 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
 
     /* ENCLAVE / create_enclave(...) / open_enclave(...) */
     if (cdb_token_equals_ci(&tok, "create_enclave") || cdb_token_equals_ci(&tok, "open_enclave")) {
-        uint8_t mut_op = cdb_token_equals_ci(&tok, "open_enclave") ? CDB_MUT_OPEN_ENCLAVE
-                                                                   : CDB_MUT_CREATE_ENCLAVE;
+        int is_open = cdb_token_equals_ci(&tok, "open_enclave");
+        uint8_t mut_op = is_open ? CDB_MUT_OPEN_ENCLAVE : CDB_MUT_CREATE_ENCLAVE;
+        uint8_t r_arg = proc_alloc_temp_reg(pc);
+        uint8_t m_args[1];
         cdb_lexer_next(&pc->lex, &tok);
         proc_expect(pc, CDB_TOK_LPAREN, "Expected '('", NULL);
-        uint8_t r_eid = proc_alloc_temp_reg(pc);
-        uint8_t r_key = proc_alloc_temp_reg(pc);
-        uint8_t m_args[2];
-        if (proc_require_arg(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
-            return CDB_E_INVALID_ARG;
-        proc_match(pc, CDB_TOK_COMMA, NULL);
-        if (proc_require_arg(pc, pw, r_key, "Expected enclave key") != CDB_OK)
+        /* One operand (M27, spec 14.3.4): create_enclave(key_ref) -- the ID is
+         * assigned from the shared counter; open_enclave(id) -- the key comes
+         * from the directory record. A second argument is rejected. */
+        if (proc_require_arg(pc, pw, r_arg,
+                             is_open ? "Expected enclave id" : "Expected enclave key")
+            != CDB_OK)
             return CDB_E_INVALID_ARG;
         if (proc_expect(pc, CDB_TOK_RPAREN, "Expected ')'", NULL) != CDB_OK)
             return CDB_E_INVALID_ARG;
-        m_args[0] = r_eid;
-        m_args[1] = r_key;
-        cdb_proc_write_call_mutation_ex(pw, out_reg, mut_op, 2, m_args);
+        m_args[0] = r_arg;
+        cdb_proc_write_call_mutation_ex(pw, out_reg, mut_op, 1, m_args);
         pc->next_reg = base_reg;
         return CDB_OK;
     }
     if (tok.kind == CDB_TOK_KW_OPEN || cdb_token_equals_ci(&tok, "OPEN")) {
+        uint8_t r_eid = proc_alloc_temp_reg(pc);
+        uint8_t m_args[1];
         cdb_lexer_next(&pc->lex, &tok);
         proc_match_str(pc, "ENCLAVE");
-        uint8_t r_eid = proc_alloc_temp_reg(pc);
-        uint8_t r_key = proc_alloc_temp_reg(pc);
-        uint8_t m_args[2];
+        /* OPEN ENCLAVE <id> -- the key comes from the directory record, not the
+         * statement (M27, spec 14.3.4). */
         if (proc_require_val(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
             return CDB_E_INVALID_ARG;
-        proc_match_str(pc, "KEY");
-        if (proc_require_val(pc, pw, r_key, "Expected enclave key") != CDB_OK)
-            return CDB_E_INVALID_ARG;
         m_args[0] = r_eid;
-        m_args[1] = r_key;
-        cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_OPEN_ENCLAVE, 2, m_args);
+        cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_OPEN_ENCLAVE, 1, m_args);
         pc->next_reg = base_reg;
         return CDB_OK;
     }
@@ -3445,17 +3442,19 @@ static cdb_status proc_compile_statement(proc_compiler *pc, cdb_proc_writer *pw)
     if (tok.kind == CDB_TOK_KW_CREATE || cdb_token_equals_ci(&tok, "CREATE")) {
         cdb_lexer_next(&pc->lex, &tok);
         if (proc_match_str(pc, "ENCLAVE")) {
-            uint8_t r_eid = proc_alloc_temp_reg(pc);
             uint8_t r_key = proc_alloc_temp_reg(pc);
-            uint8_t m_args[2];
-            if (proc_require_val(pc, pw, r_eid, "Expected enclave id") != CDB_OK)
+            uint8_t m_args[1];
+            /* CREATE ENCLAVE KEY <key_ref> -- the ID is assigned from the shared
+             * counter (M27, spec 14.3.4). KEY is required, so the old id operand
+             * (CREATE ENCLAVE <id> KEY ...) is rejected. */
+            if (!proc_match_str(pc, "KEY")) {
+                proc_set_err(pc, "Expected KEY after ENCLAVE");
                 return CDB_E_INVALID_ARG;
-            proc_match_str(pc, "KEY");
+            }
             if (proc_require_val(pc, pw, r_key, "Expected enclave key") != CDB_OK)
                 return CDB_E_INVALID_ARG;
-            m_args[0] = r_eid;
-            m_args[1] = r_key;
-            cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_CREATE_ENCLAVE, 2, m_args);
+            m_args[0] = r_key;
+            cdb_proc_write_call_mutation_ex(pw, out_reg, CDB_MUT_CREATE_ENCLAVE, 1, m_args);
             pc->next_reg = base_reg;
             return CDB_OK;
         } else if (proc_match_str(pc, "TRIGGER")) {

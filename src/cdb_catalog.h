@@ -17,9 +17,11 @@
 #include "cdb_index.h"
 #include "cdb_pager.h"
 
-/* Object kinds. */
+/* Object kinds (spec 14.3.3). */
 #define CDB_OBJ_STORE 1u
 #define CDB_OBJ_LINK_TYPE 2u
+#define CDB_OBJ_ENCLAVE 3u /* enclave directory record (14.3.4) */
+#define CDB_OBJ_JOINED 4u  /* joined store directory record (14.3.4); reserved */
 
 /* Data models (spec 6-10). */
 #define CDB_MODEL_RELATIONAL 1u
@@ -60,6 +62,32 @@ typedef struct cdb_store_info {
         vector[CDB_CATALOG_SETTINGS_MAX]; /* encoded collection settings (14.12.3); empty = none */
     size_t vector_len;
 } cdb_store_info;
+
+/* The longest key reference URI held in a directory record (spec 12.3). */
+#define CDB_ENCLAVE_KEYREF_MAX 256u
+
+/* Enclave flags (field 11, 14.3.4). */
+#define CDB_ENCLAVE_DROPPED 0x1u
+
+/* An enclave directory record, decoded (spec 14.3.4): the public half of an
+ * enclave. It names the key reference and encrypted root pages but nothing that
+ * describes the enclave's contents. M27 writes one key version; rotation
+ * (12.4) appends more. root_primary / root_mirror are 0 until the enclave's
+ * root pages exist (14.3.5). */
+typedef struct cdb_enclave_info {
+    uint64_t id;             /* object ID from the shared counter (field 2) */
+    uint64_t created_commit; /* archive commit that created it (field 10) */
+    uint32_t flags;          /* CDB_ENCLAVE_* (field 11) */
+    uint32_t cur_version;    /* current key version (field 18) */
+    char key_ref[CDB_ENCLAVE_KEYREF_MAX + 1]; /* current version's key reference (field 17) */
+    size_t key_ref_len;                       /* not zero-terminated: use this */
+    uint64_t root_primary;    /* field 19[0]: primary enclave root page; 0 = none yet */
+    uint64_t root_mirror;     /* field 19[1]: mirror enclave root page; 0 = none yet */
+    uint64_t rotate_last;     /* field 20.1: last rotated, ns since epoch */
+    uint64_t rotate_interval; /* field 20.2: ns; 0 = the config default (12.4) */
+    uint32_t rotate_overdue;  /* field 20.3: 0 default, 1 warn, 2 refuse writes, 3 refuse open */
+    uint64_t held_log;        /* field 21: held-log head page (14.4.10); 0 = none */
+} cdb_enclave_info;
 
 /* A link type (spec 6.7, 6.9, 14.13): a catalog object of its own kind. */
 typedef struct cdb_link_type_info {
@@ -114,6 +142,23 @@ cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, si
                                           uint32_t model, uint32_t page_log2, uint64_t *id);
 /* The ID the next created store will get, for pages written before it. */
 uint64_t cdb_catalog_next_store_id(const cdb_catalog *cat);
+
+/* Enclave directory (spec 14.3.4). create writes a kind-3 directory record into
+ * the public catalog body, assigns the enclave's ID from the shared object
+ * counter, and commits; *id receives the new ID. The record has no name and no
+ * key 02 (an enclave is found by ID; names live only inside its own catalog).
+ * key_ref is the current key version's reference (12.3), at most
+ * CDB_ENCLAVE_KEYREF_MAX bytes; rotate_interval (ns, 0 = config default) and
+ * rotate_overdue set the public rotation state; now_ns is the creation time,
+ * recorded as "last rotated" until the first rotation. root_primary and
+ * root_mirror name the enclave's two root pages (field 19, 14.3.5); the caller
+ * writes those pages in the same archive commit (0 means none yet). get decodes
+ * the record; CDB_E_NOT_FOUND for an ID that is not an enclave. */
+cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
+                                      uint64_t rotate_interval, uint32_t rotate_overdue,
+                                      uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
+                                      uint64_t *id);
+cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_info *out);
 /* Replaces a vector collection's settings and commits immediately. */
 cdb_status cdb_catalog_set_vector(cdb_catalog *cat, uint64_t store_id, const void *settings,
                                   size_t len);

@@ -134,7 +134,7 @@ static void test_keyop_on_master_rotation(void)
     cfg.master_key_uri = "env://CDB_TAX_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "tax_keyop", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TAX_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 42, "env://CDB_TAX_ENC"));
 
     /* No audit events yet (enclave creation is not audited here). */
     TEST_ASSERT_EQUAL_INT(CDB_OK,
@@ -224,7 +224,7 @@ static void test_keyop_without_identity_still_fires(void)
     cfg.master_key_uri = "env://CDB_TAX_MK";
     cfg.aead_alg = CDB_AEAD_AES_256_GCM;
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "tax_keyop_noid", &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, "env://CDB_TAX_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 42, "env://CDB_TAX_ENC"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_master_key(&db, "env://CDB_TAX_MK_NEW"));
 

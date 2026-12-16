@@ -141,8 +141,8 @@ static cdb_status run_script(cdb_db *test_db, const char *script, cdb_value *out
 static void test_compile_declarative_sql_parity(void)
 {
     /* Enclaves & Keys */
-    assert_compiles("CREATE ENCLAVE 1 KEY \"vault://keys/enclave1\";");
-    assert_compiles("OPEN ENCLAVE 1 KEY \"vault://keys/enclave1\";");
+    assert_compiles("CREATE ENCLAVE KEY \"vault://keys/enclave1\";");
+    assert_compiles("OPEN ENCLAVE 1;");
     assert_compiles("ROTATE MASTER KEY \"vault://keys/master2\";");
     assert_compiles("ROTATE ENCLAVE 1 KEY \"vault://keys/enclave2\";");
     assert_compiles("CHECK ROTATION;");
@@ -209,8 +209,8 @@ static void test_compile_declarative_sql_parity(void)
 static void test_compile_flux_crud_parity(void)
 {
     /* Enclaves & Keys */
-    assert_compiles("create_enclave(id: 1, key: \"vault://keys/enclave1\");");
-    assert_compiles("open_enclave(id: 1, key: \"vault://keys/enclave1\");");
+    assert_compiles("create_enclave(key: \"vault://keys/enclave1\");");
+    assert_compiles("open_enclave(id: 1);");
     assert_compiles("rotate(target: \"master\", key: \"vault://keys/master2\");");
     assert_compiles("rotate(target: \"enclave\", id: 1, key: \"vault://keys/enclave2\");");
     assert_compiles("check_rotation();");
@@ -280,8 +280,9 @@ static void test_live_execution_declarative_sql(void)
     db_test_open();
 
     /* Enclave Creation and Open */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "CREATE ENCLAVE 10 KEY \"env://CDB_TEST_ENC\";", &ret));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "OPEN ENCLAVE 10 KEY \"env://CDB_TEST_ENC\";", &ret));
+    /* The ID is assigned from the shared counter; the first object is 1. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "CREATE ENCLAVE KEY \"env://CDB_TEST_ENC\";", &ret));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "OPEN ENCLAVE 1;", &ret));
 
     /* RBAC Principal Registration, Grant, and Permission Check */
     TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db,
@@ -322,8 +323,9 @@ static void test_live_execution_flux(void)
     db_test_open();
 
     /* Enclave Creation */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "create_enclave(id: 20, key: \"env://CDB_TEST_ENC\");", &ret));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "open_enclave(id: 20, key: \"env://CDB_TEST_ENC\");", &ret));
+    /* The ID is assigned from the shared counter; the first object is 1. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "create_enclave(key: \"env://CDB_TEST_ENC\");", &ret));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db, "open_enclave(id: 1);", &ret));
 
     /* RBAC */
     TEST_ASSERT_EQUAL_INT(CDB_OK, run_script(&db,

@@ -13,6 +13,89 @@ Issue and pull-request numbers refer to the `gorovehq/combolite-core` tracker.
 
 ### Added
 
+- **Enclave directory records (M27 Slice A, `feat_m27-enclave-directory`).** An enclave is now a
+  persistent catalog object (spec 14.3.4): `cdb_catalog_create_enclave` writes a kind-3 record into
+  the public catalog body (key reference, current key version, rotation state, and the enclave root
+  pages of field 19), assigning the enclave's ID from the **shared object counter** so stores and
+  enclaves never collide, and `cdb_catalog_get_enclave` decodes it. `cdb_db_enclave_attach`
+  is a low-level raw encryption-domain activation (no catalog record, no page allocation) for the
+  pager/salt layer, which addresses domains directly below the enclave catalog.
+- **Enclave root pages (M27 Slice B, `feat_m27-enclave-directory`).** Creating an enclave now writes
+  its two **root pages** (page type `0x000A`, spec 14.3.5) — a 128-byte payload in the file's byte
+  order (magic, format version, domain ID, commit sequence, and seven catalog roots, all 0 for the
+  empty M27 enclave), encrypted under the enclave's page subkey and written alike to a primary and a
+  mirror. `create_enclave` peeks the shared ID, opens the domain in memory so the pages encrypt, writes
+  both, and names them in the directory record's field 19; the root pages and the record land in **one
+  archive commit**, with the in-memory slot cleared on failure. `cdb_db_enclave_root_read` follows
+  field 19 with a primary→mirror fall-back and validates the magic, format version and domain ID. The
+  new multi-page write sequence is held to a dedicated create crash sweep (all-or-nothing recovery
+  across every fault mode, REORDER included).
+
+### Changed
+
+- **`cdb_db_create_enclave` is now catalog-backed, assigns the ID, and takes a rotation policy (M27
+  Slices A/C, breaking).** It no longer takes a caller-chosen `enclave_id`; the signature is
+  `cdb_db_create_enclave(db, key_ref, rotate_interval, rotate_overdue, uint64_t *out_enclave_id)`. The
+  call persists a directory record, allocates the enclave's ID from the shared counter, returns it, and
+  opens the enclave in the session. `key_ref` is now **required** (the key must be resolvable on reopen,
+  spec 12.3). `rotate_interval` (nanoseconds; 0 = the database configuration's default) and
+  `rotate_overdue` (0 = the configuration's default, 1 warn, 2 refuse writes, 3 refuse open; spec
+  12.4/14.3.4) set the enclave's rotation policy in the record; `rotate_overdue > 3` is
+  `CDB_E_INVALID_ARG`. The CMBQL `CREATE ENCLAVE <id> KEY …` statement's `<id>` is currently ignored and
+  the assigned ID returned (the CMBQL grammar now drops the operand — see below).
+- **`cdb_db_open_enclave` opens from the directory record and drops `key_ref` (M27 Slice C, breaking).**
+  The signature is now `cdb_db_open_enclave(db, enclave_id)`: the directory record is the source of
+  truth, so the caller supplies only the ID. Open resolves the record's **stored** current-version key
+  reference (never a caller-supplied one), opens the domain, and **authenticates** the derived key by
+  reading a root page — a key that does not authenticate it is the wrong key, so the open fails
+  `CDB_E_SECURITY` and caches nothing (spec 14.3.5). `CDB_E_NOT_FOUND` for an ID that is not an enclave
+  or names a dropped one. The low-level, catalog-free raw-domain path stays `cdb_db_enclave_attach(db,
+  domain_id, key_ref)`; callers that opened a raw attach-domain by a second handle now use it. The CMBQL
+  `OPEN ENCLAVE <id> KEY …` statement's `KEY` clause is now ignored (the record's reference is resolved);
+  the grammar drops the operand — see below.
+- **CMBQL enclave grammar drops the vestigial operands (M27 F-C1c, breaking syntax).** The strict
+  compiler now parses one operand per enclave statement, matching the C API: `CREATE ENCLAVE KEY
+  <key>` and `create_enclave(<key>)` (the ID is assigned from the shared counter), and `OPEN ENCLAVE
+  <id>` and `open_enclave(<id>)` (the key is resolved from the directory record). The old
+  two-operand forms (`CREATE ENCLAVE <id> KEY …`, `OPEN ENCLAVE <id> KEY …`, `create_enclave(id,
+  key)`, `open_enclave(id, key)`) are **rejected** — verified by `test_compile_reject` (the strict
+  grammar boundary). `ROTATE ENCLAVE <id> KEY <uri>` is unchanged (rotation names its new key).
+- **Per-enclave rotation enforcement at open (M27, spec 12.4/14.3.4).** `cdb_db_open_enclave` now
+  refuses to open an enclave whose key rotation is **overdue** and whose overdue response is
+  `3` (refuse-open): it returns `CDB_E_SECURITY` **before any key is fetched** (the rotation state is
+  public). Overdue is computed from the record's timer — `now - rotate_last > interval`, with the
+  interval defaulting to the database configuration (`rotation_interval_days`, days→ns, overflow-guarded)
+  and the overdue response defaulting to the database rotation policy. The clock is the coordinator's
+  monotonic-backed clock, so a backward wall-clock jump cannot flap the decision. Refuse-**writes** (`2`)
+  is not yet enforced: an enclave has no data-store write path at this milestone, so that guard is
+  deferred to the enclave-store slice (tracked) rather than shipped unprovable.
+
+### Removed
+
+- **Generated (reference-less) enclave keys.** `cdb_db_create_enclave` no longer accepts a NULL
+  `key_ref` to mint a random in-memory-only key: a persistent enclave's key must be resolvable on
+  reopen (spec 12.3). Pager/salt-layer code that wants an ephemeral raw domain uses
+  `cdb_db_enclave_attach` with an explicit reference.
+
+### Security
+
+- **Enclave key wrapping moved to deterministic AES Key Wrap (M27 prerequisite, `fix_crypto-aes-kw-wrap`).**
+  `cdb_crypto_wrap_key` now wraps the 32-byte enclave/domain key under the master key with **AES Key
+  Wrap** (NIST SP 800-38F "KW", RFC 3394) via mbedTLS `nist_kw`, replacing the random-nonce AES-256-GCM
+  envelope. The wrap is **nonce-free and deterministic**, so the CWE-323 nonce-reuse class is now
+  structurally impossible (there is no nonce to reuse — the earlier fixed-nonce bug was
+  GHSA-2xx7-85rc-w3q8). `CDB_WRAPPED_KEY_SIZE` changes from 60 (nonce ∥ tag ∥ ciphertext) to **40**
+  (wrapped material ∥ 8-byte ICV); safe because no wrapped key is persisted before M27. Unwrap verifies
+  the ICV and fails closed (no key bytes emitted) on mismatch. Held to an **RFC 3394 §4.6 known-answer
+  test** and a determinism test, both proven red against the pre-change wrap. See ADR-0019. (M27)
+
+### Removed
+
+- **`cdb_crypto_wrap_key_env`** — AES Key Wrap is deterministic and consumes no RNG, so the
+  environment-RNG wrap variant is gone; callers use `cdb_crypto_wrap_key` directly (ADR-0019).
+
+### Added
+
 - **Public consumer facade F1 — CMBQL query submission + streaming row iteration (ADR-0018, #122).**
   Additive over the F0 skeleton (ADR-0017): the opaque public ABI (`<combolite/cdb_db.h>`) gains an
   opaque `cdb_query` handle and `cdb_conn_query` (compile the CMBQL text against the connection's

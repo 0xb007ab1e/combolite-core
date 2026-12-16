@@ -57,6 +57,19 @@ enum {
     F_VECTOR      /* optional: vector collection settings */
 };
 
+/* Enclave directory record fields (spec 14.3.4). Fields 1, 2, 10, 11 are
+ * F_KIND, F_ID, F_CREATED, F_FLAGS above. */
+enum {
+    FE_KEY_VERSIONS = 17, /* array of {1: version, 2: key reference} */
+    FE_CUR_VERSION = 18,  /* current key version (an int) */
+    FE_ROOT_PAGES = 19,   /* array of two ints: primary, mirror root page */
+    FE_ROTATION = 20,     /* object {1: last rotated, 2: interval, 3: overdue} */
+    FE_HELD_LOG = 21      /* held-log head page (an int) */
+};
+/* Sub-field IDs inside the nested objects of fields 17 and 20. */
+enum { FKV_VERSION = 1, FKV_REF = 2 };
+enum { FR_LAST = 1, FR_INTERVAL = 2, FR_OVERDUE = 3 };
+
 /* -------------------------------------------------------- keys */
 
 /* A body key: the kind byte, then order-preserving encoded parts (cdb_key).
@@ -664,6 +677,241 @@ cdb_status cdb_catalog_get_store(cdb_catalog *cat, uint64_t id, cdb_store_info *
 {
     uint8_t ref[REF_SIZE];
     return load_store(cat, id, info, ref);
+}
+
+/* -------------------------------------------------------- enclave records */
+
+/* Encodes an enclave directory record into cat->page (spec 14.3.4). The value
+ * writer's error is sticky, checked once at the end. */
+static cdb_status encode_enclave(cdb_catalog *cat, const cdb_enclave_info *in, size_t *len)
+{
+    cdb_value_writer w;
+    cdb_value_writer_init(&w, cat->page, cdb_page_capacity(cat->pager->fmt, cat->pager->page_size),
+                          cat->pager->order, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, F_KIND);
+    cdb_value_write_int(&w, CDB_OBJ_ENCLAVE);
+    cdb_value_field(&w, F_ID);
+    cdb_value_write_int(&w, (int64_t)in->id);
+    cdb_value_field(&w, F_CREATED);
+    cdb_value_write_int(&w, (int64_t)in->created_commit);
+    cdb_value_field(&w, F_FLAGS);
+    cdb_value_write_int(&w, (int64_t)in->flags);
+    /* 17: key versions, an array of {1: version, 2: reference}. M27 writes the
+     * one current version; rotation (12.4) appends more, in version order. */
+    cdb_value_field(&w, FE_KEY_VERSIONS);
+    cdb_value_begin_array(&w);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, FKV_VERSION);
+    cdb_value_write_int(&w, (int64_t)in->cur_version);
+    cdb_value_field(&w, FKV_REF);
+    cdb_value_write_string(&w, in->key_ref, in->key_ref_len);
+    cdb_value_end_object(&w);
+    cdb_value_end_array(&w);
+    cdb_value_field(&w, FE_CUR_VERSION);
+    cdb_value_write_int(&w, (int64_t)in->cur_version);
+    /* 19: enclave root pages [primary, mirror]; 0 until they exist (14.3.5). */
+    cdb_value_field(&w, FE_ROOT_PAGES);
+    cdb_value_begin_array(&w);
+    cdb_value_write_int(&w, (int64_t)in->root_primary);
+    cdb_value_write_int(&w, (int64_t)in->root_mirror);
+    cdb_value_end_array(&w);
+    /* 20: rotation state (public, so checkable before any key is fetched). */
+    cdb_value_field(&w, FE_ROTATION);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, FR_LAST);
+    cdb_value_write_int(&w, (int64_t)in->rotate_last);
+    cdb_value_field(&w, FR_INTERVAL);
+    cdb_value_write_int(&w, (int64_t)in->rotate_interval);
+    cdb_value_field(&w, FR_OVERDUE);
+    cdb_value_write_int(&w, (int64_t)in->rotate_overdue);
+    cdb_value_end_object(&w);
+    cdb_value_field(&w, FE_HELD_LOG);
+    cdb_value_write_int(&w, (int64_t)in->held_log);
+    cdb_value_end_object(&w);
+    *len = cdb_value_writer_len(&w);
+    return w.error;
+}
+
+/* Reads one non-negative int array element. CDB_E_CORRUPT when the array ends
+ * early or the element is not a non-negative int. */
+static cdb_status next_u64(cdb_value_iter *it, uint64_t *out)
+{
+    cdb_value v;
+    int done;
+    cdb_status s = cdb_value_array_next(it, &v, &done);
+    if (s != CDB_OK)
+        return s;
+    if (done || v.type != CDB_TYPE_INT || v.as.i64 < 0)
+        return CDB_E_CORRUPT;
+    *out = (uint64_t)v.as.i64;
+    return CDB_OK;
+}
+
+/* Decodes an enclave directory record (spec 14.3.4). CDB_E_NOT_FOUND when the
+ * object is not an enclave; CDB_E_CORRUPT for anything malformed. */
+static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
+                                 cdb_enclave_info *out)
+{
+    cdb_byte_order o = cat->pager->order;
+    cdb_value obj, arr, rot, kv;
+    cdb_value_iter it;
+    int64_t iv;
+    int found, done;
+    cdb_status s;
+
+    if (cdb_value_validate(p, len, o, CDB_DECIMAL_COMPACT, 0) != CDB_OK
+        || cdb_value_read(p, len, o, &obj) != CDB_OK || obj.type != CDB_TYPE_OBJECT)
+        return CDB_E_CORRUPT;
+    if ((s = field_int(&obj, o, F_KIND, &iv)) != CDB_OK)
+        return s;
+    if (iv != CDB_OBJ_ENCLAVE)
+        return CDB_E_NOT_FOUND; /* another kind of object: not an enclave */
+
+    memset(out, 0, sizeof *out);
+    if ((s = field_int(&obj, o, F_ID, &iv)) != CDB_OK)
+        return s;
+    out->id = (uint64_t)iv;
+    if ((s = field_int(&obj, o, F_CREATED, &iv)) != CDB_OK)
+        return s;
+    out->created_commit = (uint64_t)iv;
+    if ((s = field_int(&obj, o, F_FLAGS, &iv)) != CDB_OK)
+        return s;
+    out->flags = (uint32_t)iv;
+    if ((s = field_int(&obj, o, FE_CUR_VERSION, &iv)) != CDB_OK)
+        return s;
+    out->cur_version = (uint32_t)iv;
+    if ((s = field_int(&obj, o, FE_HELD_LOG, &iv)) != CDB_OK)
+        return s;
+    out->held_log = (uint64_t)iv;
+
+    /* 19: root pages [primary, mirror]. */
+    if ((s = cdb_value_object_get(&obj, o, FE_ROOT_PAGES, &arr, &found)) != CDB_OK)
+        return s;
+    if (!found || arr.type != CDB_TYPE_ARRAY)
+        return CDB_E_CORRUPT;
+    if ((s = cdb_value_array_iter(&arr, o, &it)) != CDB_OK)
+        return s;
+    if ((s = next_u64(&it, &out->root_primary)) != CDB_OK
+        || (s = next_u64(&it, &out->root_mirror)) != CDB_OK)
+        return s;
+
+    /* 20: rotation object. */
+    if ((s = cdb_value_object_get(&obj, o, FE_ROTATION, &rot, &found)) != CDB_OK)
+        return s;
+    if (!found || rot.type != CDB_TYPE_OBJECT)
+        return CDB_E_CORRUPT;
+    if ((s = field_int(&rot, o, FR_LAST, &iv)) != CDB_OK)
+        return s;
+    out->rotate_last = (uint64_t)iv;
+    if ((s = field_int(&rot, o, FR_INTERVAL, &iv)) != CDB_OK)
+        return s;
+    out->rotate_interval = (uint64_t)iv;
+    if ((s = field_int(&rot, o, FR_OVERDUE, &iv)) != CDB_OK)
+        return s;
+    out->rotate_overdue = (uint32_t)iv;
+
+    /* 17: key versions; copy the current version's reference. */
+    if ((s = cdb_value_object_get(&obj, o, FE_KEY_VERSIONS, &arr, &found)) != CDB_OK)
+        return s;
+    if (!found || arr.type != CDB_TYPE_ARRAY)
+        return CDB_E_CORRUPT;
+    if ((s = cdb_value_array_iter(&arr, o, &it)) != CDB_OK)
+        return s;
+    for (;;) {
+        cdb_value entry;
+        int64_t ver;
+        if ((s = cdb_value_array_next(&it, &entry, &done)) != CDB_OK)
+            return s;
+        if (done)
+            break;
+        if (entry.type != CDB_TYPE_OBJECT)
+            return CDB_E_CORRUPT;
+        if ((s = field_int(&entry, o, FKV_VERSION, &ver)) != CDB_OK)
+            return s;
+        if (ver >= 0 && (uint64_t)ver == (uint64_t)out->cur_version) {
+            if ((s = cdb_value_object_get(&entry, o, FKV_REF, &kv, &found)) != CDB_OK)
+                return s;
+            if (!found || kv.type != CDB_TYPE_STRING || kv.payload_len > CDB_ENCLAVE_KEYREF_MAX)
+                return CDB_E_CORRUPT;
+            memcpy(out->key_ref, kv.payload, kv.payload_len);
+            out->key_ref_len = kv.payload_len;
+        }
+    }
+    if (out->key_ref_len == 0)
+        return CDB_E_CORRUPT; /* the current key version has no reference */
+    return CDB_OK;
+}
+
+cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
+                                      uint64_t rotate_interval, uint32_t rotate_overdue,
+                                      uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
+                                      uint64_t *id)
+{
+    cdb_enclave_info info;
+    uint8_t ref[REF_SIZE];
+    uint64_t next;
+    size_t len;
+    key k;
+    cdb_status s;
+
+    if (id == NULL || key_ref == NULL || key_ref_len == 0
+        || key_ref_len > CDB_ENCLAVE_KEYREF_MAX || rotate_overdue > 3u)
+        return CDB_E_INVALID_ARG;
+    if ((s = ensure_created(cat)) != CDB_OK)
+        return s;
+
+    next = cdb_catalog_next_store_id(cat);
+    memset(&info, 0, sizeof info);
+    info.id = next;
+    info.created_commit = cat->pager->hs.record.committed_seq + 1;
+    info.cur_version = 1;
+    memcpy(info.key_ref, key_ref, key_ref_len);
+    info.key_ref_len = key_ref_len;
+    info.rotate_last = now_ns; /* creation time until the first rotation (14.3.4) */
+    info.rotate_interval = rotate_interval;
+    info.rotate_overdue = rotate_overdue;
+    info.root_primary = root_primary; /* field 19: the caller wrote these in this commit */
+    info.root_mirror = root_mirror;
+    /* the held log (21) stays 0 until its first held record (14.4.10). */
+
+    if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
+        return s;
+    if ((s = write_record(cat, ref, 1, cat->page, len)) != CDB_OK)
+        return s;
+    /* Key 01 + ID only: an enclave has no name and no key 02 (14.3.4). */
+    if ((s = k_object(&k, info.id)) != CDB_OK || (s = put_both(cat, &k, ref, REF_SIZE)) != CDB_OK)
+        return s;
+    if ((s = finish(cat, next + 1)) != CDB_OK)
+        return s;
+    *id = info.id;
+    return CDB_OK;
+}
+
+cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_info *out)
+{
+    const uint8_t *p;
+    size_t len, vlen;
+    int found;
+    key k;
+    uint8_t ref[REF_SIZE];
+    cdb_status s;
+
+    if (out == NULL)
+        return CDB_E_INVALID_ARG;
+    if ((s = k_object(&k, id)) != CDB_OK)
+        return s;
+    if ((s = get_either(cat, &k, ref, REF_SIZE, &vlen, &found)) != CDB_OK)
+        return s;
+    if (!found)
+        return CDB_E_NOT_FOUND;
+    if (vlen != REF_SIZE)
+        return CDB_E_CORRUPT;
+    if ((s = read_record(cat, ref, &p, &len)) != CDB_OK)
+        return s;
+    if ((s = decode_enclave(cat, p, len, out)) != CDB_OK)
+        return s;
+    return out->id == id ? CDB_OK : CDB_E_CORRUPT;
 }
 
 /* Renaming to the current name is a no-op; to another store's name is

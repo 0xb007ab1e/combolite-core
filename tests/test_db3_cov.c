@@ -413,17 +413,18 @@ static void test_crypto_branches(void)
 
     /* an enclave on a database without a master key is a security error. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_kv("enc_plain"));
-    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_DB3_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_crypto("enc_c"));
     /* argument guards. */
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_create_enclave(&db, 0, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_enclave_attach(&db, 0, "env://CDB_DB3_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_rotate_master_key(&db, NULL));
     TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_rotate_master_key(&db, "env://CDB_DB3_NOSUCH"));
 
-    /* an enclave whose key is generated (no key reference). */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, ENCLAVE, NULL));
+    /* a raw in-memory domain opened from a key reference (M27: a resolvable
+     * reference is required; the old generated-key path is gone). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_DB3_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 1, "secret"));
 
     /* rotate the master key with every enclave re-wrapped under it. */
@@ -438,9 +439,9 @@ static void test_crypto_branches(void)
         while (!done);
     }
     /* opening an enclave id that has no pages yet simply records the key. */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 99u, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 99u, "env://CDB_DB3_ENC"));
     /* a bad key reference for an open is reported. */
-    TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 77u, "env://CDB_DB3_NOSUCH"));
+    TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 77u, "env://CDB_DB3_NOSUCH"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -499,7 +500,7 @@ static void test_fault_sweep_full(void)
             crashed = 1;
         if (cdb_db_scrub(&db, 1, &done) != CDB_OK)
             crashed = 1;
-        if (cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_DB3_ENC") != CDB_OK)
+        if (cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_DB3_ENC") != CDB_OK)
             crashed = 1;
         if (cdb_db_crdt_export_slice(&db, NULL, slice, sizeof slice, &slen) != CDB_OK)
             crashed = 1;
@@ -608,11 +609,12 @@ static void test_governance_reopen(void)
 static void test_enclave_overflow(void)
 {
     unsigned i = 0;
+    setenv("CDB_DB3_ENC", "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", 1);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_crypto("encof"));
     /* the enclave table holds sixteen; the seventeenth overflows it. */
     for (i = 0; i < 16u; i++)
-        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 100u + i, NULL));
-    TEST_ASSERT_EQUAL_INT(CDB_E_OVERFLOW, cdb_db_create_enclave(&db, 200u, NULL));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 100u + i, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_E_OVERFLOW, cdb_db_enclave_attach(&db, 200u, "env://CDB_DB3_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -706,7 +708,7 @@ static void test_maintenance_faults(void)
         /* master-key rotation and enclave creation under fault. */
         if (cdb_db_open(&db, &env, "mf", &cfg, &h) == CDB_OK) {
             cdb_faultenv_arm(&fe, op, CDB_CRASH_DROP_UNSYNCED, 0, 0);
-            if (cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_DB3_ENC") != CDB_OK)
+            if (cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_DB3_ENC") != CDB_OK)
                 any_err = 1;
             (void)cdb_db_close(&db);
         }
@@ -1031,7 +1033,7 @@ static void test_rbac_and_rotation(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_check_key_rotation(&db));
 
     /* create an enclave, then rotate its key; a bad new-key reference fails. */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, ENCLAVE, "env://CDB_DB3_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, ENCLAVE, "env://CDB_DB3_ENC"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, put_enc(ENCLAVE, 1, "rbac-secret"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, ENCLAVE, "env://CDB_DB3_ENC2"));
     TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, ENCLAVE, "env://CDB_DB3_NOSUCH"));

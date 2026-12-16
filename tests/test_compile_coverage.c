@@ -55,7 +55,7 @@ static void test_statement_variants_compile(void)
     ok("SET RETENTION TIMESERIES \"m\" SERIES 1 AGE 3600;");
     ok("APPLY RETENTION TIMESERIES \"m\" SERIES 1 TIME 5000;");
     ok("FREE BLOB 1 PAGE 5 COUNT 1 LEN 1024;");
-    ok("OPEN ENCLAVE 1 KEY \"env://k\";");
+    ok("OPEN ENCLAVE 1;");
     ok("REGISTER PRINCIPAL 1 TENANT 1 PUBKEY \"ab\";");
     ok("APPEND INTO TIMESERIES \"m\" SERIES 1 TIME 1000 VALUE 42.5;");
     ok("PRUNE TIMESERIES \"m\" SERIES 1 BEFORE 500;");

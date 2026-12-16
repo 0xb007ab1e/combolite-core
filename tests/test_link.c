@@ -926,8 +926,8 @@ static void test_link_enclave_opaque_pointers(void)
     r_doc = D(doc_e);
     commit();
 
-    /* Open an enclave with ID 42 (cdb_db_create_enclave marks it active) */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 42, NULL));
+    /* Activate encryption domain 42 in memory (raw domain, no catalog record) */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 42, "custom://enc"));
 
     r_opaque = cdb_ref_opaque(42, 0xCAFEBABEULL);
     r_bad_opaque = cdb_ref_opaque(999, 0xDEADBEEFULL);

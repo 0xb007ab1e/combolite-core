@@ -130,6 +130,65 @@ static void test_create_find_get_and_reopen(void)
     TEST_ASSERT_EQUAL_UINT64(3, pager.catroot.next_object_id);
 }
 
+/* An enclave is a catalog object (spec 14.3.4): its ID is drawn from the shared
+ * object counter -- so stores and enclaves never collide -- and its directory
+ * record round-trips through a reopen. M27 Slice A writes the directory half;
+ * the enclave root pages (field 19) do not exist yet, so they read back as 0. */
+static void test_create_get_enclave(void)
+{
+    cdb_enclave_info info;
+    cdb_store_info sinfo;
+    uint64_t e1, e2, s;
+
+    /* Argument guards (complete mediation, fail-closed). */
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_catalog_create_enclave(&cat, NULL, 0u, 0u, 0u, 0u, 0u, 0u, &e1));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
+                          cdb_catalog_create_enclave(&cat, "x", 0u, 0u, 0u, 0u, 0u, 0u, &e1));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_E_INVALID_ARG,
+        cdb_catalog_create_enclave(&cat, "x", 1u, 0u, 4u, 0u, 0u, 0u, &e1)); /* overdue>3 */
+
+    /* Field 19 (root pages) round-trips: e1 names pages 11/12, e2 has none yet. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_create_enclave(&cat, "vault://k1", 10u, 86400u, 2u,
+                                                             123u, 11u, 12u, &e1));
+    TEST_ASSERT_EQUAL_UINT64(1, e1); /* 0 is the catalog itself */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_catalog_create_enclave(&cat, "env://k2", 8u, 0u, 0u, 7u, 0u, 0u, &e2));
+    TEST_ASSERT_EQUAL_UINT64(2, e2);
+
+    /* A store drawn next shares the counter -- no ID reuse across kinds. */
+    s = create("mixed", CDB_MODEL_DOCUMENT);
+    TEST_ASSERT_EQUAL_UINT64(3, s);
+
+    /* Decode the first record. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&cat, e1, &info));
+    TEST_ASSERT_EQUAL_UINT64(e1, info.id);
+    TEST_ASSERT_EQUAL_UINT32(1u, info.cur_version);
+    TEST_ASSERT_EQUAL_UINT64(10u, (uint64_t)info.key_ref_len);
+    TEST_ASSERT_EQUAL_MEMORY("vault://k1", info.key_ref, 10u);
+    TEST_ASSERT_EQUAL_UINT64(86400u, info.rotate_interval);
+    TEST_ASSERT_EQUAL_UINT32(2u, info.rotate_overdue);
+    TEST_ASSERT_EQUAL_UINT64(123u, info.rotate_last);
+    TEST_ASSERT_EQUAL_UINT64(11u, info.root_primary); /* field 19 round-trips */
+    TEST_ASSERT_EQUAL_UINT64(12u, info.root_mirror);
+    TEST_ASSERT_EQUAL_UINT64(0u, info.held_log);
+    TEST_ASSERT_TRUE(info.created_commit > 0u);
+
+    /* Cross-kind: an enclave ID is not a store, and a store ID is not an enclave. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_catalog_get_store(&cat, e1, &sinfo));
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_catalog_get_enclave(&cat, s, &info));
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_catalog_get_enclave(&cat, 999u, &info));
+
+    /* The record survives a reopen. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, reopen());
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&cat, e2, &info));
+    TEST_ASSERT_EQUAL_UINT64(e2, info.id);
+    TEST_ASSERT_EQUAL_UINT64(8u, (uint64_t)info.key_ref_len);
+    TEST_ASSERT_EQUAL_MEMORY("env://k2", info.key_ref, 8u);
+    TEST_ASSERT_EQUAL_UINT64(4, pager.catroot.next_object_id); /* three objects created */
+}
+
 static void test_rejects_bad_input(void)
 {
     uint64_t id;
@@ -382,6 +441,7 @@ int main(void)
     UNITY_BEGIN();
     RUN_TEST(test_empty_catalog);
     RUN_TEST(test_create_find_get_and_reopen);
+    RUN_TEST(test_create_get_enclave);
     RUN_TEST(test_rejects_bad_input);
     RUN_TEST(test_rename_keeps_id);
     RUN_TEST(test_rename_keeps_reserved_names);

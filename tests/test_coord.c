@@ -961,10 +961,10 @@ static void test_two_processes_encrypted_merge(void)
 
     keyed_procs = 1;
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     cdb_faultenv_on_sleep(&fe, tick_both, NULL);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p2));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p2.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p2.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_TRUE(memcmp(p1.db.session_salt, p2.db.session_salt, 16) != 0);
     TEST_ASSERT_EQUAL_MEMORY(p2.db.session_salt, p2.db.journal.hdr.salt, 16);
 
@@ -1006,10 +1006,10 @@ static void test_take_over_encrypted_slot(void)
 {
     keyed_procs = 1;
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     cdb_faultenv_on_sleep(&fe, tick_both, NULL);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p2));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p2.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p2.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&p2.db, CDB_DURABILITY_DEFAULT));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&p2.db, ENCLAVE, 5, CDB_OP_REPLACE, "secret", 6));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&p2.db));
@@ -1033,7 +1033,7 @@ static void test_take_over_encrypted_slot(void)
     cdb_faultenv_on_sleep(&fe, NULL, NULL);
     TEST_ASSERT_FALSE(file_exists(DIR "/db.cdbwork"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_STRING("secret", value_of(&p1, 5));
     TEST_ASSERT_EQUAL_STRING("b", value_of(&p1, 2));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
@@ -1048,13 +1048,13 @@ static void test_merge_defers_undecryptable(void)
 {
     keyed_procs = 1;
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
 
     cdb_faultenv_on_sleep(&fe, tick_both, NULL);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1)); /* p1 never opens the enclave */
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p2));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p2.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p2.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&p2.db, CDB_DURABILITY_DEFAULT));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&p2.db, 1, 1, CDB_OP_PATCH, "a", 1));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&p2.db));
@@ -1076,7 +1076,7 @@ static void test_merge_defers_undecryptable(void)
     cdb_faultenv_on_sleep(&fe, NULL, NULL);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1)); /* alone: recovery defers it again */
     TEST_ASSERT_EQUAL_STRING("", value_of(&p1, 2));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_reconcile(&p1.db));
     TEST_ASSERT_EQUAL_STRING("secret", value_of(&p1, 5));
     TEST_ASSERT_EQUAL_STRING("b", value_of(&p1, 2));
@@ -1093,13 +1093,13 @@ static void test_accept_loss_drops_undecryptable(void)
 {
     keyed_procs = 1;
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));
 
     cdb_faultenv_on_sleep(&fe, tick_both, NULL);
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p2));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p2.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p2.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&p2.db, CDB_DURABILITY_DEFAULT));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&p2.db, ENCLAVE, 5, CDB_OP_REPLACE, "secret", 6));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&p2.db, 1, 3, CDB_OP_PATCH, "x", 1)); /* same transaction */
@@ -1124,7 +1124,7 @@ static void test_accept_loss_drops_undecryptable(void)
     TEST_ASSERT_FALSE(file_exists(DIR "/db.cdbwork"));
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, open_proc(&p1));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&p1.db, ENCLAVE, "custom://enc"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&p1.db, ENCLAVE, "custom://enc"));
     TEST_ASSERT_EQUAL_STRING("", value_of(&p1, 5)); /* given up */
     TEST_ASSERT_EQUAL_STRING("b", value_of(&p1, 2));
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&p1.db));

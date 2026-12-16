@@ -387,13 +387,13 @@ static void test_each_opsite_increments_only_on_success_in_tx(void)
 
     /* 6. create_enclave */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_savepoint(&db, &m));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, 9001, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 9001, "env://CDB_TEST_ENC"));
     TEST_ASSERT_EQUAL_UINT32(6u, db.tx_nonjournaled_count);
     TEST_ASSERT_EQUAL_INT(CDB_E_STATE, cdb_tx_rollback_to(&db, &m));
 
     /* 7. open_enclave (re-opens the existing enclave; mutates its in-memory state) */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_savepoint(&db, &m));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 9001, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, 9001, "env://CDB_TEST_ENC"));
     TEST_ASSERT_EQUAL_UINT32(7u, db.tx_nonjournaled_count);
     TEST_ASSERT_EQUAL_INT(CDB_E_STATE, cdb_tx_rollback_to(&db, &m));
 
@@ -599,7 +599,7 @@ static void test_failed_nonjournaled_op_does_not_block_rollback(void)
     /* Invalid/hostile arguments: each op fails and leaves the counter at 0. */
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_register_principal(&db, 0, 1, dummy_pubkey));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_grant_role(&db, 0, 1, 42, CDB_PERM_READ));
-    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_create_enclave(&db, 0, "env://CDB_TEST_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG, cdb_db_enclave_attach(&db, 0, "env://CDB_TEST_ENC"));
     TEST_ASSERT_EQUAL_UINT32(0u, db.tx_nonjournaled_count);
 
     /* Only data after the mark, no successful non-journaled change: admitted. */

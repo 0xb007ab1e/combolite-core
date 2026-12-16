@@ -234,53 +234,61 @@ static void test_key_wrapping(void)
     TEST_ASSERT_EQUAL_INT(CDB_E_CORRUPT, cdb_crypto_unwrap_key(master, wrapped, recovered));
 }
 
-static void test_key_wrapping_nonce_unique(void)
+static void test_key_wrapping_kat_rfc3394(void)
 {
-    /* Regression (CWE-323): one master key wrapping two different enclave keys
-     * must NOT reuse the AES-256-GCM keystream. Under a fixed nonce the two
-     * ciphertexts satisfy ct_a ^ ct_b == key_a ^ key_b (the CTR keystream
-     * cancels); a per-wrap random nonce breaks that relation. */
+    /* Known-answer test: RFC 3394 section 4.6 ("Wrap 256 bits of Key Data with
+     * a 256-bit KEK"). AES Key Wrap is deterministic, so the 40-byte output is
+     * exact and checkable — a property the former random-nonce GCM wrap could
+     * not offer. Proves the wrap is standard SP 800-38F KW (RFC 3394). */
+    static const uint8_t kek[CDB_CRYPTO_KEY_SIZE] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F,
+        0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+        0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F };
+    static const uint8_t key[CDB_CRYPTO_KEY_SIZE] = {
+        0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77,
+        0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF,
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+        0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F };
+    static const uint8_t expect[CDB_WRAPPED_KEY_SIZE] = {
+        0x28, 0xC9, 0xF4, 0x04, 0xC4, 0xB8, 0x10, 0xF4,
+        0xCB, 0xCC, 0xB3, 0x5C, 0xFB, 0x87, 0xF8, 0x26,
+        0x3F, 0x57, 0x86, 0xE2, 0xD8, 0x0E, 0xD3, 0x26,
+        0xCB, 0xC7, 0xF0, 0xE7, 0x1A, 0x99, 0xF4, 0x3B,
+        0xFB, 0x98, 0x8B, 0x9B, 0x7A, 0x02, 0xDD, 0x21 };
+    uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
+    uint8_t rec[CDB_CRYPTO_KEY_SIZE];
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_wrap_key(kek, key, wrapped));
+    TEST_ASSERT_EQUAL_MEMORY(expect, wrapped, CDB_WRAPPED_KEY_SIZE);
+
+    /* And it unwraps back to the original. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_unwrap_key(kek, wrapped, rec));
+    TEST_ASSERT_EQUAL_MEMORY(key, rec, CDB_CRYPTO_KEY_SIZE);
+}
+
+static void test_key_wrapping_deterministic(void)
+{
+    /* AES-KW is nonce-free and deterministic: the same (master, key) wraps to
+     * the identical 40-byte blob every time. This is the structural property
+     * that retires the CWE-323 nonce-reuse class entirely (there is no nonce to
+     * reuse), replacing the old per-wrap-random-nonce regression. */
     uint8_t master[CDB_CRYPTO_KEY_SIZE];
     uint8_t key_a[CDB_CRYPTO_KEY_SIZE];
-    uint8_t key_b[CDB_CRYPTO_KEY_SIZE];
     uint8_t wa[CDB_WRAPPED_KEY_SIZE];
-    uint8_t wb[CDB_WRAPPED_KEY_SIZE];
     uint8_t wa2[CDB_WRAPPED_KEY_SIZE];
     uint8_t rec[CDB_CRYPTO_KEY_SIZE];
-    const uint8_t *ct_a;
-    const uint8_t *ct_b;
-    size_t ct_off = (size_t)CDB_AEAD_NONCE_SIZE + (size_t)CDB_AEAD_TAG_SIZE;
-    int keystream_reused = 1;
-    size_t i;
 
     memset(master, 0x11, sizeof master);
     memset(key_a, 0xAA, sizeof key_a);
-    memset(key_b, 0x55, sizeof key_b);
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_wrap_key(master, key_a, wa));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_wrap_key(master, key_b, wb));
-
-    ct_a = wa + ct_off;
-    ct_b = wb + ct_off;
-    for (i = 0; i < (size_t)CDB_CRYPTO_KEY_SIZE; i++) {
-        if ((uint8_t)(ct_a[i] ^ ct_b[i]) != (uint8_t)(key_a[i] ^ key_b[i])) {
-            keystream_reused = 0;
-            break;
-        }
-    }
-    TEST_ASSERT_FALSE_MESSAGE(keystream_reused,
-        "AES-256-GCM keystream reused across wraps (fixed-nonce regression, CWE-323)");
-
-    /* The per-wrap nonce must differ even when wrapping the same key twice. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_wrap_key(master, key_a, wa2));
-    TEST_ASSERT_TRUE_MESSAGE(memcmp(wa, wa2, (size_t)CDB_AEAD_NONCE_SIZE) != 0,
-        "per-wrap nonce is not unique");
+    TEST_ASSERT_EQUAL_MEMORY_MESSAGE(wa, wa2, CDB_WRAPPED_KEY_SIZE,
+        "AES-KW must be deterministic: identical inputs -> identical wrap");
 
-    /* Both wrapped keys still round-trip. */
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_unwrap_key(master, wa, rec));
     TEST_ASSERT_EQUAL_MEMORY(key_a, rec, CDB_CRYPTO_KEY_SIZE);
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_crypto_unwrap_key(master, wb, rec));
-    TEST_ASSERT_EQUAL_MEMORY(key_b, rec, CDB_CRYPTO_KEY_SIZE);
 }
 
 /* ---------------------------------------------- CR3 keystore read path (#72) */
@@ -321,16 +329,15 @@ static void test_unwrap_tamper_fails_closed(void)
     uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
     uint8_t out[CDB_CRYPTO_KEY_SIZE];
     uint8_t sentinel[CDB_CRYPTO_KEY_SIZE];
-    /* Representative byte in each region: nonce[0], tag (nonce+0), ct (nonce+tag). */
-    const size_t off_nonce = 0;
-    const size_t off_tag = (size_t)CDB_AEAD_NONCE_SIZE;
-    const size_t off_ct = (size_t)CDB_AEAD_NONCE_SIZE + (size_t)CDB_AEAD_TAG_SIZE;
+    /* Representative byte across the AES-KW blob: first wrapped semiblock, a
+     * middle byte, and the trailing ICV region. Any single-byte flip must fail
+     * the integrity check. */
     size_t regions[3];
     size_t r;
 
-    regions[0] = off_nonce;
-    regions[1] = off_tag;
-    regions[2] = off_ct;
+    regions[0] = 0;
+    regions[1] = (size_t)CDB_CRYPTO_KEY_SIZE / 2u;
+    regions[2] = (size_t)CDB_WRAPPED_KEY_SIZE - 1u;
 
     memset(master, 0x12, sizeof master);
     memset(wrong_master, 0x56, sizeof wrong_master);
@@ -439,7 +446,7 @@ static int h72_open_with_enclave(cdb_db *db, cdb_env *env, const char *name)
         h.db_id[i] = (uint8_t)(0x30 + i);
 
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(db, env, name, &cfg, &h));
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(db, 42, "env://CDB_H72_ENC"));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(db, 42, "env://CDB_H72_ENC"));
 
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == 42) {
@@ -581,7 +588,8 @@ int main(void)
     RUN_TEST(test_subkey_derivation);
     RUN_TEST(test_subkey_known_answers);
     RUN_TEST(test_key_wrapping);
-    RUN_TEST(test_key_wrapping_nonce_unique);
+    RUN_TEST(test_key_wrapping_kat_rfc3394);
+    RUN_TEST(test_key_wrapping_deterministic);
     RUN_TEST(test_unwrap_roundtrip);
     RUN_TEST(test_unwrap_tamper_fails_closed);
     RUN_TEST(test_enclave_set_key_derives_seal_repl);

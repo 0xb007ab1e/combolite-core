@@ -4361,11 +4361,11 @@ static int ct_bytes_equal(const uint8_t *a, const uint8_t *b, size_t len)
 }
 
 /* CR3 (audit #72): the in-core keystore read counterpart to
- * cdb_crypto_wrap_key_env. Unwraps a persisted nonce||tag||ciphertext wrapped
- * enclave key under master_key via AES-256-GCM auth_decrypt, into a transient
- * buffer. Fails closed: any auth/tag failure -> CDB_E_SECURITY with NO key
- * bytes written to enclave_key_out (no partial/garbage key), and the transient
- * is zeroized on every path. */
+ * cdb_crypto_wrap_key. Unwraps a persisted AES Key Wrap blob (wrapped material
+ * || ICV, SP 800-38F) under master_key into a transient buffer. Fails closed:
+ * any ICV/auth failure -> CDB_E_SECURITY with NO key bytes written to
+ * enclave_key_out (no partial/garbage key), and the transient is zeroized on
+ * every path. */
 cdb_status db_enclave_unwrap_stored_key(const uint8_t master_key[CDB_CRYPTO_KEY_SIZE],
                                         const uint8_t wrapped_in[CDB_WRAPPED_KEY_SIZE],
                                         uint8_t enclave_key_out[CDB_CRYPTO_KEY_SIZE])
@@ -4417,7 +4417,129 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
     return s;
 }
 
-static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                       uint32_t rotate_overdue, uint64_t *out_enclave_id);
+
+/* ----------------------------------------- enclave root pages (spec 14.3.5) */
+
+#define CDB_ENCLAVE_ROOT_SIZE 128u
+#define CDB_ENCLAVE_ROOT_VERSION 1u
+static const uint8_t CDB_ENCLAVE_ROOT_MAGIC[8] = { 0x89, 0x43, 0x44, 0x42,
+                                                   0x45, 0x4E, 0x43, 0x0A }; /* \x89CDBENC\n */
+
+/* Writes the 128-byte root payload in the file's byte order (14.3.5). */
+static void enclave_root_encode(uint8_t buf[CDB_ENCLAVE_ROOT_SIZE], cdb_byte_order o,
+                                const cdb_enclave_root *r)
+{
+    memset(buf, 0, CDB_ENCLAVE_ROOT_SIZE); /* reserved words (12, 88) stay zero */
+    memcpy(buf, CDB_ENCLAVE_ROOT_MAGIC, 8);
+    cdb_store_u32(buf + 8, CDB_ENCLAVE_ROOT_VERSION, o);
+    cdb_store_u64(buf + 16, r->domain_id, o);
+    cdb_store_u64(buf + 24, r->commit_seq, o);
+    cdb_store_u64(buf + 32, r->body_root, o);
+    cdb_store_u64(buf + 40, r->mirror_root, o);
+    cdb_store_u64(buf + 48, r->schema_root, o);
+    cdb_store_u64(buf + 56, r->quick_root, o);
+    cdb_store_u64(buf + 64, r->dedup_root, o);
+    cdb_store_u64(buf + 72, r->audit_root, o);
+    cdb_store_u64(buf + 80, r->nib_root, o);
+}
+
+/* Decodes and validates a root payload. CDB_E_CORRUPT on a bad magic, format
+ * version or domain ID (14.3.5). */
+static cdb_status enclave_root_decode(const uint8_t *buf, size_t len, cdb_byte_order o,
+                                      uint64_t expect_domain, cdb_enclave_root *out)
+{
+    if (len < CDB_ENCLAVE_ROOT_SIZE || memcmp(buf, CDB_ENCLAVE_ROOT_MAGIC, 8) != 0
+        || cdb_load_u32(buf + 8, o) != CDB_ENCLAVE_ROOT_VERSION)
+        return CDB_E_CORRUPT;
+    out->domain_id = cdb_load_u64(buf + 16, o);
+    if (out->domain_id != expect_domain)
+        return CDB_E_CORRUPT;
+    out->commit_seq = cdb_load_u64(buf + 24, o);
+    out->body_root = cdb_load_u64(buf + 32, o);
+    out->mirror_root = cdb_load_u64(buf + 40, o);
+    out->schema_root = cdb_load_u64(buf + 48, o);
+    out->quick_root = cdb_load_u64(buf + 56, o);
+    out->dedup_root = cdb_load_u64(buf + 64, o);
+    out->audit_root = cdb_load_u64(buf + 72, o);
+    out->nib_root = cdb_load_u64(buf + 80, o);
+    return CDB_OK;
+}
+
+/* Allocates the two root pages and writes the (empty, M27) root payload to both
+ * in the enclave's domain, so the pager encrypts them under the enclave's page
+ * subkey. The enclave slot must already be open. The pages are dirty until the
+ * caller's commit; both are written alike (14.3.5). */
+static cdb_status enclave_write_roots(cdb_db *db, uint64_t enclave_id, uint64_t commit_seq,
+                                      uint64_t *primary, uint64_t *mirror)
+{
+    uint8_t payload[CDB_ENCLAVE_ROOT_SIZE];
+    cdb_enclave_root r;
+    cdb_page_header t;
+    uint64_t lids[2];
+    cdb_status s;
+    int i;
+
+    memset(&r, 0, sizeof r); /* every catalog root is 0: a new enclave's catalog is empty */
+    r.domain_id = enclave_id;
+    r.commit_seq = commit_seq;
+    enclave_root_encode(payload, db->pager.order, &r);
+
+    for (i = 0; i < 2; i++)
+        if ((s = cdb_pager_alloc(&db->pager, &lids[i])) != CDB_OK)
+            return s;
+    memset(&t, 0, sizeof t);
+    t.type = CDB_PAGE_TYPE_ENCLAVE_ROOT;
+    t.store_id = 0; /* every encrypted page's store id is 0 (12.8) */
+    t.domain_id = enclave_id;
+    for (i = 0; i < 2; i++)
+        if ((s = cdb_pager_write(&db->pager, lids[i], &t, payload, CDB_ENCLAVE_ROOT_SIZE)) != CDB_OK)
+            return s;
+    *primary = lids[0];
+    *mirror = lids[1];
+    return CDB_OK;
+}
+
+static cdb_status db_enclave_root_read_in(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out)
+{
+    cdb_enclave_info rec;
+    cdb_page_header h;
+    uint8_t *page = db->cfg.catalog_page;
+    uint64_t lids[2];
+    cdb_status s;
+    int i;
+
+    if (db == NULL || out == NULL || page == NULL)
+        return CDB_E_INVALID_ARG;
+    if ((s = cdb_catalog_get_enclave(&db->catalog, enclave_id, &rec)) != CDB_OK)
+        return s;
+    if (rec.root_primary == 0 && rec.root_mirror == 0)
+        return CDB_E_NOT_FOUND; /* the enclave has no root pages yet */
+    lids[0] = rec.root_primary;
+    lids[1] = rec.root_mirror;
+    /* Primary first, then the mirror; both bad is CDB_E_CORRUPT (14.3.5). */
+    for (i = 0; i < 2; i++) {
+        if (lids[i] == 0)
+            continue;
+        s = cdb_pager_read(&db->pager, lids[i], page, &h);
+        if (s == CDB_OK && h.type == CDB_PAGE_TYPE_ENCLAVE_ROOT
+            && enclave_root_decode(page + cdb_page_payload_offset(db->pager.fmt), h.payload_len,
+                                   db->pager.order, enclave_id, out)
+                   == CDB_OK)
+            return CDB_OK;
+    }
+    return CDB_E_CORRUPT;
+}
+
+cdb_status cdb_db_enclave_root_read(cdb_db *db, uint64_t enclave_id, cdb_enclave_root *out)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_enclave_root_read_in(db, enclave_id, out);
+    cdb_db_unlock(db);
+    return r;
+}
 
 /* Audit #67: record one non-journaled straight-through state change on an op's
  * successful, state-mutating path. Counts only inside an open transaction
@@ -4432,19 +4554,170 @@ static inline void tx_note_nonjournaled(cdb_db *db)
         db->tx_nonjournaled_count++;
 }
 
-cdb_status cdb_db_create_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                 uint32_t rotate_overdue, uint64_t *out_enclave_id)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = db_create_enclave_in(db, enclave_id, key_ref);
+    r = db_create_enclave_in(db, key_ref, rotate_interval, rotate_overdue, out_enclave_id);
     cdb_db_unlock(db);
     return r;
 }
 
-static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+/* M27 (spec 12.8, 14.3.4): an enclave is now a persistent catalog object. Its
+ * ID is assigned from the shared object counter, not by the caller; a public
+ * directory record (the key reference, rotation state, and -- from a later
+ * slice -- the encrypted root pages) is written and committed, then the enclave
+ * is opened in this session. The enclave's own catalog (its root pages, 14.3.5)
+ * is created by a later slice; this slice writes the directory half. */
+static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
+                                       uint32_t rotate_overdue, uint64_t *out_enclave_id)
 {
     unsigned i;
     int free_idx = -1;
+    uint8_t raw_key[32];
+    uint64_t now_ns, new_id = 0, commit_seq, rp = 0, rm = 0;
+    size_t ref_len;
+    cdb_status s;
+
+    if (db == NULL || key_ref == NULL || out_enclave_id == NULL || rotate_overdue > 3u)
+        return CDB_E_INVALID_ARG;
+    ref_len = strlen(key_ref);
+    if (ref_len == 0 || ref_len > CDB_ENCLAVE_KEYREF_MAX)
+        return CDB_E_INVALID_ARG;
+    if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
+        return CDB_E_SECURITY;
+
+    /* A free in-memory slot and a resolvable key are both required before the
+     * directory record is committed, so a failure persists nothing. The key
+     * must come from the keystore (12.3): a random, reference-less key could
+     * not be resolved again on reopen, so it is no longer accepted. */
+    for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++)
+        if (!db->enclaves[i].in_use) {
+            free_idx = (int)i;
+            break;
+        }
+    if (free_idx == -1)
+        return CDB_E_OVERFLOW;
+
+    s = cdb_crypto_resolve_key(key_ref, db->is_production, db->key_provider, db->key_provider_ctx,
+                               raw_key);
+    if (s != CDB_OK)
+        return s;
+
+    now_ns = (uint64_t)cdb_coord_clock(&db->coord);
+    if ((s = catalog_ready(db)) != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        return s;
+    }
+
+    /* The ID the record and root pages share, and the commit that writes them,
+     * are both known before the write because the baton is held (single-writer):
+     * no other object can be created in between (14.3.2, 14.3.5). */
+    new_id = cdb_catalog_next_store_id(&db->catalog);
+    commit_seq = db->pager.hs.record.committed_seq + 1;
+
+    /* Open the domain in memory first, so the root pages encrypt under its page
+     * subkey (the pager's key callback reads the live slot). */
+    db->enclaves[free_idx].enclave_id = new_id;
+    db->enclaves[free_idx].key_version = 1;
+    s = enclave_set_key(db, free_idx, raw_key);
+    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
+        return s;
+    }
+    db->enclaves[free_idx].in_use = 1;
+
+    /* Write the two enclave root pages (14.3.5), then the directory record that
+     * names them in field 19 (14.3.4), as one archive commit. The catalog's
+     * commit flushes the dirty root pages with the record. */
+    s = enclave_write_roots(db, new_id, commit_seq, &rp, &rm);
+    if (s == CDB_OK)
+        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, rotate_interval,
+                                       rotate_overdue, now_ns, rp, rm, &new_id);
+    s = finish_archive_op(db, s);
+    if (s != CDB_OK) {
+        /* Nothing committed: discard the opened domain so a retry is clean. */
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
+        return s;
+    }
+
+    *out_enclave_id = new_id;
+    return CDB_OK;
+}
+
+static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
+static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id);
+
+/* The enclave's effective rotation interval in ns: its own (field 20), or -- when
+ * 0 -- the database configuration's default (rotation_interval_days, 12.4), with
+ * the days->ns conversion overflow-guarded. 0 means no timer (never overdue). */
+static uint64_t enclave_rotation_interval_ns(cdb_db *db, const cdb_enclave_info *rec)
+{
+    const uint64_t NS_PER_DAY = 86400000000000ULL;
+    uint64_t days;
+    if (rec->rotate_interval != 0)
+        return rec->rotate_interval;
+    days = db->rotation_interval_days;
+    if (days == 0)
+        return 0;
+    return days > UINT64_MAX / NS_PER_DAY ? UINT64_MAX : days * NS_PER_DAY;
+}
+
+/* The enclave's effective overdue response (14.3.4): its own (field 20), or --
+ * when 0 -- the database policy mapped onto the 1 warn / 2 refuse-writes /
+ * 3 refuse-open scale. */
+static uint32_t enclave_overdue_response(const cdb_db *db, const cdb_enclave_info *rec)
+{
+    if (rec->rotate_overdue != 0)
+        return rec->rotate_overdue;
+    switch (db->rotation_policy) {
+    case CDB_ROTATION_REFUSE_OPEN:
+        return 3u;
+    case CDB_ROTATION_REFUSE_WRITES:
+        return 2u;
+    case CDB_ROTATION_WARN:
+    default:
+        return 1u;
+    }
+}
+
+/* Whether the enclave's key rotation is overdue: the environment's clock is past
+ * rotate_last by more than the effective interval (12.4). The coord clock is
+ * monotonic-backed, so a backward wall-clock jump cannot make this flap (14.4.4). */
+static int enclave_rotation_overdue(cdb_db *db, const cdb_enclave_info *rec)
+{
+    uint64_t iv = enclave_rotation_interval_ns(db, rec);
+    int64_t now = cdb_coord_clock(&db->coord);
+    uint64_t un = now > 0 ? (uint64_t)now : 0u;
+    if (iv == 0)
+        return 0;
+    return un > rec->rotate_last && (un - rec->rotate_last) > iv;
+}
+
+cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_open_enclave_catalog_in(db, enclave_id);
+    cdb_db_unlock(db);
+    return r;
+}
+
+/* Catalog-backed open (spec 14.3.4, 14.3.5): the directory record names the
+ * enclave and holds the current-version key reference, so the caller supplies
+ * only the ID. The record's reference is resolved (never a caller's), the domain
+ * is opened, and the key is authenticated against a root page; a key that does
+ * not authenticate it is the wrong key -- the open fails CDB_E_SECURITY and
+ * caches nothing (14.3.5). Shares the raw in-memory activation with
+ * cdb_db_enclave_attach but, unlike it, consults the catalog. */
+static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
+{
+    cdb_enclave_info rec;
+    cdb_enclave_root root;
+    unsigned i;
+    int idx = -1;
     uint8_t raw_key[32];
     cdb_status s;
 
@@ -4452,49 +4725,69 @@ static cdb_status db_create_enclave_in(cdb_db *db, uint64_t enclave_id, const ch
         return CDB_E_INVALID_ARG;
     if (!db->has_salt) /* encryption needs a master key and its session salt (12.1) */
         return CDB_E_SECURITY;
+    if (!db->has_catalog)
+        return CDB_E_STATE;
+
+    s = cdb_catalog_get_enclave(&db->catalog, enclave_id, &rec);
+    if (s != CDB_OK)
+        return s; /* CDB_E_NOT_FOUND: the ID is not an enclave */
+    if (rec.flags & CDB_ENCLAVE_DROPPED)
+        return CDB_E_NOT_FOUND; /* a dropped enclave is logically absent */
+
+    /* Rotation state is public and checked before any key is fetched (14.3.4):
+     * an overdue enclave whose response is "refuse to open" is not opened. */
+    if (enclave_overdue_response(db, &rec) == 3u && enclave_rotation_overdue(db, &rec))
+        return CDB_E_SECURITY;
 
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use && db->enclaves[i].enclave_id == enclave_id)
-            return CDB_E_EXISTS;
-        if (!db->enclaves[i].in_use && free_idx == -1)
-            free_idx = (int)i;
+            return CDB_OK; /* already open (and already authenticated) */
+        if (!db->enclaves[i].in_use && idx == -1)
+            idx = (int)i;
     }
-
-    if (free_idx == -1)
+    if (idx == -1)
         return CDB_E_OVERFLOW;
 
-    if (key_ref != NULL) {
-        s = cdb_crypto_resolve_key(key_ref, db->is_production, db->key_provider,
-                                   db->key_provider_ctx, raw_key);
-        if (s != CDB_OK)
-            return s;
-    } else {
-        s = cdb_crypto_random_bytes_env(&db->env, raw_key, 32);
-        if (s != CDB_OK)
-            return s;
-    }
-
-    db->enclaves[free_idx].enclave_id = enclave_id;
-    db->enclaves[free_idx].key_version = 1;
-    s = enclave_set_key(db, free_idx, raw_key);
-
-    cdb_crypto_wipe(raw_key, sizeof raw_key);
-
+    /* Fetch and derive the key the record names (14.3.4, 12.3). */
+    s = cdb_crypto_resolve_key(rec.key_ref, db->is_production, db->key_provider,
+                               db->key_provider_ctx, raw_key);
     if (s != CDB_OK)
         return s;
+    db->enclaves[idx].enclave_id = enclave_id;
+    db->enclaves[idx].key_version = rec.cur_version;
+    s = enclave_set_key(db, idx, raw_key);
+    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+        return s;
+    }
+    db->enclaves[idx].in_use = 1;
 
-    db->enclaves[free_idx].in_use = 1;
-    tx_note_nonjournaled(db); /* #67: non-journaled enclave state change */
+    /* Authenticate: a correct key decrypts and verifies a root page. A wrong key
+     * fails the page's AEAD tag, so discard the slot and fail closed (14.3.5). */
+    s = db_enclave_root_read_in(db, enclave_id, &root);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+        return CDB_E_SECURITY;
+    }
+    /* #67: opening mutates non-journaled in-memory enclave state a savepoint
+     * rollback cannot undo, so it is a counted site (as the raw path is). */
+    tx_note_nonjournaled(db);
     return CDB_OK;
 }
 
-static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char *key_ref);
-
-cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id, const char *key_ref)
+/* Low-level raw-domain activation: resolves key_ref and opens domain_id in
+ * memory, with NO catalog directory record and NO page allocation (unlike
+ * cdb_db_create_enclave). The caller chooses the ID. Used by the pager/salt
+ * layer, which addresses encryption domains directly, below the enclave
+ * catalog (spec 12.1, 14.2.8). Shares the in-memory open path with
+ * cdb_db_open_enclave; the distinction is that this one never consults the
+ * catalog, so it stays stable as open_enclave becomes catalog-aware. */
+cdb_status cdb_db_enclave_attach(cdb_db *db, uint64_t domain_id, const char *key_ref)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = db_open_enclave_in(db, enclave_id, key_ref);
+    r = db_open_enclave_in(db, domain_id, key_ref);
     cdb_db_unlock(db);
     return r;
 }
@@ -4575,13 +4868,13 @@ static cdb_status db_rotate_master_key_in(cdb_db *db, const char *new_master_key
     /* Verify re-wrapping for all active enclaves under the new master key, and
      * (CR3, audit #72) read it straight back with the in-core keystore unwrap
      * caller. The wrap+unwrap round-trip is the keystore read-path counterpart
-     * to cdb_crypto_wrap_key_env: if a wrapped enclave key does not unwrap to
+     * to cdb_crypto_wrap_key: if a wrapped enclave key does not unwrap to
      * the original under new_mk, rotation fails closed (CDB_E_SECURITY) BEFORE
      * new_mk is committed, so a persisted key can never become unreadable. */
     for (i = 0; i < sizeof(db->enclaves) / sizeof(db->enclaves[0]); i++) {
         if (db->enclaves[i].in_use) {
             uint8_t back[32];
-            s = cdb_crypto_wrap_key_env(&db->env, new_mk, db->enclaves[i].enclave_key, wrapped);
+            s = cdb_crypto_wrap_key(new_mk, db->enclaves[i].enclave_key, wrapped);
             if (s == CDB_OK)
                 s = db_enclave_unwrap_stored_key(new_mk, wrapped, back);
             if (s == CDB_OK && !ct_bytes_equal(back, db->enclaves[i].enclave_key, 32))
