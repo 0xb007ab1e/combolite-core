@@ -341,17 +341,29 @@ static const uint8_t *domain_page_key(cdb_db *db, uint64_t domain, uint32_t *ver
 /* The page subkey of an open domain under salt (spec 12.2, 14.2.8): this
  * session's is kept, any other is derived from the domain key.
  * CDB_E_SECURITY when the domain is not open. */
-static cdb_status domain_page_key_for(cdb_db *db, uint64_t domain, const uint8_t salt[16],
-                                      uint8_t key_out[32])
+/* The page subkey for a page of this domain written under key version key_version
+ * and this salt (S1 rotation persistence). A page records the version that
+ * encrypted it (spec 12.4); the subkey is derived from THAT version's raw key, so a
+ * page written before a rotation still decrypts. Fast path: the current version
+ * under this session's salt uses the cached page_key. A page naming a version the
+ * enclave no longer holds fails closed (CDB_E_SECURITY). */
+static cdb_status domain_page_key_for(cdb_db *db, uint64_t domain, uint32_t key_version,
+                                      const uint8_t salt[16], uint8_t key_out[32])
 {
     int i = enclave_index(db, domain);
+    unsigned v;
     if (i < 0)
         return CDB_E_SECURITY;
-    if (db->has_salt && memcmp(salt, db->session_salt, 16) == 0) {
+    if (key_version == db->enclaves[i].key_version && db->has_salt
+        && memcmp(salt, db->session_salt, 16) == 0) {
         memcpy(key_out, db->enclaves[i].page_key, 32);
         return CDB_OK;
     }
-    return cdb_crypto_derive_subkey(db->enclaves[i].enclave_key, CDB_SUBKEY_PAGE, salt, key_out);
+    for (v = 0; v < db->enclaves[i].kver_count; v++)
+        if (db->enclaves[i].kver[v].version == key_version)
+            return cdb_crypto_derive_subkey(db->enclaves[i].kver[v].enclave_key, CDB_SUBKEY_PAGE,
+                                            salt, key_out);
+    return CDB_E_SECURITY; /* the page names a key version this enclave does not hold */
 }
 
 /* The in-memory salt-table entry with this index, or NULL. */
@@ -372,7 +384,6 @@ static cdb_status cdb_db_domain_key_cb(void *ctx, uint64_t domain_id, uint32_t k
 {
     cdb_db *db = (cdb_db *)ctx;
     const uint8_t *salt;
-    (void)key_version;
 
     if (db == NULL || key_out == NULL)
         return CDB_E_INVALID_ARG;
@@ -386,7 +397,7 @@ static cdb_status cdb_db_domain_key_cb(void *ctx, uint64_t domain_id, uint32_t k
             return CDB_E_CORRUPT;
         salt = e->salt;
     }
-    return domain_page_key_for(db, domain_id, salt, key_out);
+    return domain_page_key_for(db, domain_id, key_version, salt, key_out);
 }
 
 /* ------------------------------------------------- session salts (14.2.8) */
@@ -586,8 +597,11 @@ static cdb_status read_record(cdb_db *db, cdb_journal *j, uint64_t offset, uint8
         uint64_t after = offset + CDB_RECORD_HEADER_SIZE + (uint64_t)cdb_load_u32(buf + 4, j->order)
                          + CDB_RECORD_TRAILER_SIZE;
         uint8_t key[32], mark[2];
-        /* Under the salt of the session that wrote the journal (14.2.8). */
-        if ((s = domain_page_key_for(db, cdb_load_u64(buf + 24, j->order), j->hdr.salt, key))
+        /* Under the salt of the session that wrote the journal (14.2.8) and the key
+         * version the record recorded (offset 40, as cdb_journal decodes it) -- S1:
+         * a record written under an older enclave key version still decrypts. */
+        if ((s = domain_page_key_for(db, cdb_load_u64(buf + 24, j->order),
+                                     cdb_load_u32(buf + 40, j->order), j->hdr.salt, key))
             != CDB_OK) {
             *next = after;
             return s;
@@ -808,6 +822,7 @@ static cdb_status apply_range(cdb_db *db, cdb_journal *j, uint64_t tx_id, uint64
              * replay keeps the original attribution (apply_change). */
             d.principal = r.principal;
             d.has_principal = (r.flags & CDB_RECORD_FLAG_PRINCIPAL) != 0;
+            d.key_version = r.key_version; /* S1: the version that encrypted this change */
             if ((s = db->cfg.apply(db->cfg.apply_ctx, &db->pager, &d)) != CDB_OK)
                 return s;
             ws_ring_acc_add(acc, &r);
@@ -4508,6 +4523,29 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
     return s;
 }
 
+/* S1 (enclave-key rotation persistence): remember an in-use version's RAW key in
+ * the slot's kver[] so a page written under it still decrypts after a rotation
+ * (domain_page_key_for selects the key by the page's recorded version). Replaces an
+ * existing same-version entry, else appends. CDB_E_OVERFLOW past the bound -- the
+ * catalog's field-17 append is bounded identically, so this is a defensive
+ * fail-closed, not reachable in normal use. */
+static cdb_status enclave_record_version(cdb_db *db, int idx, uint32_t version,
+                                         const uint8_t raw[32])
+{
+    unsigned n = db->enclaves[idx].kver_count, i;
+    for (i = 0; i < n; i++)
+        if (db->enclaves[idx].kver[i].version == version) {
+            memcpy(db->enclaves[idx].kver[i].enclave_key, raw, 32);
+            return CDB_OK;
+        }
+    if (n >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
+        return CDB_E_OVERFLOW;
+    db->enclaves[idx].kver[n].version = version;
+    memcpy(db->enclaves[idx].kver[n].enclave_key, raw, 32);
+    db->enclaves[idx].kver_count = n + 1;
+    return CDB_OK;
+}
+
 static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
                                        uint32_t rotate_overdue, uint64_t *out_enclave_id);
 
@@ -4584,6 +4622,10 @@ static cdb_status enclave_write_roots(cdb_db *db, uint64_t enclave_id, uint64_t 
     t.type = CDB_PAGE_TYPE_ENCLAVE_ROOT;
     t.store_id = 0; /* every encrypted page's store id is 0 (12.8) */
     t.domain_id = enclave_id;
+    {
+        int ei = enclave_index(db, enclave_id); /* S1: stamp the current key version */
+        t.key_version = ei >= 0 ? db->enclaves[ei].key_version : 1u;
+    }
     for (i = 0; i < 2; i++)
         if ((s = cdb_pager_write(&db->pager, lids[i], &t, payload, CDB_ENCLAVE_ROOT_SIZE)) != CDB_OK)
             return s;
@@ -4730,7 +4772,10 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
      * subkey (the pager's key callback reads the live slot). */
     db->enclaves[free_idx].enclave_id = new_id;
     db->enclaves[free_idx].key_version = 1;
+    db->enclaves[free_idx].kver_count = 0; /* fresh slot: version 1 recorded next (S1) */
     s = enclave_set_key(db, free_idx, raw_key);
+    if (s == CDB_OK)
+        s = enclave_record_version(db, free_idx, 1u, raw_key);
     cdb_crypto_wipe(raw_key, sizeof raw_key);
     if (s != CDB_OK) {
         cdb_crypto_wipe(wrapped, sizeof wrapped);
@@ -4872,16 +4917,27 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
     s = db_kek_load(db, 0);
     if (s != CDB_OK)
         return s;
-    s = db_enclave_unwrap_stored_key(db->kek, rec.wrapped_key, raw_key);
-    if (s != CDB_OK)
-        return CDB_E_SECURITY;
     db->enclaves[idx].enclave_id = enclave_id;
     db->enclaves[idx].key_version = rec.cur_version;
-    s = enclave_set_key(db, idx, raw_key);
-    cdb_crypto_wipe(raw_key, sizeof raw_key);
-    if (s != CDB_OK) {
-        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
-        return s;
+    db->enclaves[idx].kver_count = 0;
+    /* S1: unwrap EVERY in-use version's key under the KEK into kver[], so a page
+     * written under an older version still decrypts after a rotation; set the
+     * current version's active subkeys. A bad ICV / wrong master key fails closed
+     * (CDB_E_SECURITY), caching nothing. */
+    {
+        unsigned vi;
+        for (vi = 0; vi < rec.version_count; vi++) {
+            s = db_enclave_unwrap_stored_key(db->kek, rec.versions[vi].wrapped_key, raw_key);
+            if (s == CDB_OK)
+                s = enclave_record_version(db, idx, rec.versions[vi].version, raw_key);
+            if (s == CDB_OK && rec.versions[vi].version == rec.cur_version)
+                s = enclave_set_key(db, idx, raw_key);
+            cdb_crypto_wipe(raw_key, sizeof raw_key);
+            if (s != CDB_OK) {
+                cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+                return CDB_E_SECURITY;
+            }
+        }
     }
     db->enclaves[idx].in_use = 1;
 
@@ -4946,7 +5002,10 @@ static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char
     db->enclaves[idx].enclave_id = enclave_id;
     if (db->enclaves[idx].key_version == 0)
         db->enclaves[idx].key_version = 1;
+    db->enclaves[idx].kver_count = 0;
     s = enclave_set_key(db, idx, raw_key);
+    if (s == CDB_OK) /* S1: the raw path holds the single current version */
+        s = enclave_record_version(db, idx, db->enclaves[idx].key_version, raw_key);
 
     cdb_crypto_wipe(raw_key, sizeof raw_key);
 
@@ -5049,7 +5108,11 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
 {
     unsigned i;
     int idx = -1;
-    uint8_t raw_key[32];
+    uint8_t raw_key[32], wrapped[CDB_WRAPPED_KEY_SIZE];
+    cdb_enclave_info info;
+    const char *ref;
+    size_t ref_len;
+    uint32_t new_version;
     cdb_status s;
 
     if (db == NULL || enclave_id == 0)
@@ -5063,6 +5126,11 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
     }
     if (idx == -1)
         return CDB_E_NOT_FOUND;
+    /* Bound the version table up front (S1): a rotation the catalog would reject for
+     * overflow must not derive a key it cannot persist. Retire an old version first
+     * (deferred to the compaction slice, S3). */
+    if (db->enclaves[idx].kver_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
+        return CDB_E_OUT_OF_BUDGET;
 
     if (new_enclave_key_uri != NULL) {
         s = cdb_crypto_resolve_key(new_enclave_key_uri, db->is_production, db->key_provider,
@@ -5075,15 +5143,60 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
             return s;
     }
 
-    db->enclaves[idx].key_version++;
-    s = enclave_set_key(db, idx, raw_key);
+    new_version = (uint32_t)(db->enclaves[idx].key_version + 1u);
 
-    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    /* A catalog-backed enclave (cdb_db_create_enclave) persists the rotation; a raw
+     * attached domain (cdb_db_enclave_attach) has no directory record, so it rotates
+     * in memory only (not durable by design). */
+    s = cdb_catalog_get_enclave(&db->catalog, enclave_id, &info);
     if (s == CDB_OK) {
-        cdb_pager_cache_wipe_domain(&db->pager, enclave_id);
-        tx_note_nonjournaled(db); /* #67: non-journaled enclave-key rotation state change */
+        /* The new version's reference: the supplied URI, else reuse the enclave's
+         * current reference (informational under the KEK envelope -- the wrapped blob
+         * is authoritative, G4/ADR-0022). */
+        if (new_enclave_key_uri != NULL) {
+            ref = new_enclave_key_uri;
+            ref_len = strlen(new_enclave_key_uri);
+            if (ref_len == 0 || ref_len > CDB_ENCLAVE_KEYREF_MAX) {
+                cdb_crypto_wipe(raw_key, sizeof raw_key);
+                return CDB_E_INVALID_ARG;
+            }
+        } else {
+            ref = info.key_ref;
+            ref_len = info.key_ref_len;
+        }
+        /* KEK-wrap the new key and PERSIST it as a new field-17 version (durable)
+         * BEFORE any in-memory change (S1): a crash before the catalog commit leaves
+         * the old current version intact; after it, reopen sees the new version as
+         * current and still holds every older one, so old pages keep decrypting. */
+        s = db_kek_load(db, 0);
+        if (s == CDB_OK)
+            s = cdb_crypto_wrap_key(db->kek, raw_key, wrapped);
+        if (s == CDB_OK)
+            s = cdb_catalog_add_enclave_key_version(&db->catalog, enclave_id, new_version, ref,
+                                                    ref_len, wrapped);
+        cdb_crypto_wipe(wrapped, sizeof wrapped);
+    } else if (s == CDB_E_NOT_FOUND) {
+        s = CDB_OK; /* raw attached domain: in-memory rotation only */
     }
-    return s;
+    if (s != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        return s;
+    }
+
+    /* Durable now: the in-memory swap is logically infallible. Keep the new
+     * version's raw key for multi-version page decryption, make it current, and bump
+     * the live version. */
+    db->enclaves[idx].key_version = new_version;
+    s = enclave_record_version(db, idx, new_version, raw_key);
+    if (s == CDB_OK)
+        s = enclave_set_key(db, idx, raw_key);
+    cdb_crypto_wipe(raw_key, sizeof raw_key);
+    if (s != CDB_OK)
+        return s; /* unreachable: bounded above, subkey derivation cannot fail here */
+
+    cdb_pager_cache_wipe_domain(&db->pager, enclave_id);
+    tx_note_nonjournaled(db); /* #67: non-journaled enclave-key rotation state change */
+    return CDB_OK;
 }
 
 static cdb_status db_check_key_rotation_in(cdb_db *db);

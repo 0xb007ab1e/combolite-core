@@ -67,8 +67,24 @@ typedef struct cdb_store_info {
 /* The longest key reference URI held in a directory record (spec 12.3). */
 #define CDB_ENCLAVE_KEYREF_MAX 256u
 
+/* The most key versions a directory record (field 17) holds at once (spec 12.4).
+ * Rotation appends one; a version is retired once nothing uses it. Bounded so the
+ * record stays no-heap and fits a catalog record page (the encoder fails closed if
+ * a rotation would overflow the page). */
+#define CDB_ENCLAVE_KEY_VERSIONS_MAX 8u
+
 /* Enclave flags (field 11, 14.3.4). */
 #define CDB_ENCLAVE_DROPPED 0x1u
+
+/* One key version inside field 17 (spec 14.3.4): a version number, its key
+ * reference (sub-field 2, provenance only), and the enclave key for that version
+ * wrapped under the KEK (sub-field 3, ADR-0022). */
+typedef struct cdb_enclave_key_version {
+    uint32_t version;
+    char key_ref[CDB_ENCLAVE_KEYREF_MAX + 1];
+    size_t key_ref_len; /* not zero-terminated: use this */
+    uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE];
+} cdb_enclave_key_version;
 
 /* An enclave directory record, decoded (spec 14.3.4): the public half of an
  * enclave. It names the key reference and encrypted root pages but nothing that
@@ -89,6 +105,11 @@ typedef struct cdb_enclave_info {
      * the key_ref is kept for provenance (12.6) but is not consulted on open. */
     uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]; /* field 17 version object, sub-field 3 */
     int has_wrapped;                           /* 1 iff wrapped_key is set/decoded */
+    /* S1 (enclave-key rotation persistence): every key version still in use (field
+     * 17), in increasing version order. The single key_ref/wrapped_key above mirror
+     * the entry whose version == cur_version. version_count >= 1 after decode. */
+    cdb_enclave_key_version versions[CDB_ENCLAVE_KEY_VERSIONS_MAX];
+    unsigned version_count;
     uint64_t root_primary;    /* field 19[0]: primary enclave root page; 0 = none yet */
     uint64_t root_mirror;     /* field 19[1]: mirror enclave root page; 0 = none yet */
     uint64_t rotate_last;     /* field 20.1: last rotated, ns since epoch */
@@ -168,6 +189,17 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
                                       uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
                                       uint64_t *id);
 cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_info *out);
+/* S1 (enclave-key rotation persistence): append a new key version to an enclave's
+ * directory record (field 17) and make it current (field 18), then rewrite+commit
+ * the record in place. new_version must be greater than the current one; key_ref is
+ * the new version's reference (<= CDB_ENCLAVE_KEYREF_MAX) and wrapped_key its key
+ * wrapped under the KEK (ADR-0022). CDB_E_NOT_FOUND for a non-enclave ID;
+ * CDB_E_OVERFLOW once CDB_ENCLAVE_KEY_VERSIONS_MAX is reached or the record would
+ * exceed a catalog page (fail-closed, nothing persisted); CDB_E_INVALID_ARG for a
+ * non-increasing version or a bad argument. */
+cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t new_version,
+                                               const char *key_ref, size_t key_ref_len,
+                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]);
 /* G4 (ADR-0022): the key-encryption key (KEK) envelope. The database's single KEK
  * wraps every enclave key; the KEK itself is stored once, wrapped under the master
  * key, as a catalog singleton (body key 0B). put replaces it and commits; get reads

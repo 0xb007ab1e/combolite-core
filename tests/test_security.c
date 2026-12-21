@@ -69,6 +69,7 @@ static cdb_status kv_apply(void *ctx, cdb_pager *p, const cdb_delta *d)
     /* The enclave the test created owns its own store id as its domain; every
      * other store is public (domain 0). */
     t.domain_id = (g_enc != 0u && d->store_id == g_enc) ? d->store_id : 0u;
+    t.key_version = d->key_version; /* S1: the page keeps the version that encrypted it */
     return cdb_pager_write(p, d->entry_id, &t, d->data, d->len);
 }
 
@@ -405,6 +406,101 @@ static void test_enclave_create_crash_sweep(void)
     TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
 }
 
+/* S1 crash sweep: an enclave-key rotation appends a key version to the directory
+ * record and commits it -- a new single-record write sequence. The baseline file
+ * holds an enclave at version 1 with one page written under it. Recovery after a
+ * crash at any point must be all-or-nothing: the record names version 1 (rotation
+ * not durable) or version 2 (durable, both versions kept), and the version-1 page
+ * decrypts either way -- never a torn record or a lost old key. */
+static void enc_rotate_setup(void)
+{
+    cdb_header hh = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encrotcrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "v1_payload", 10));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status enc_rotate_work(void)
+{
+    cdb_status s;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    if ((s = cdb_db_open(&db, &env, "encrotcrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_open_enclave(&db, g_enc)) != CDB_OK
+        || (s = cdb_db_rotate_enclave_key(&db, g_enc, "env://CDB_TEST_ENC_V2")) != CDB_OK)
+        return s; /* db is left for the reboot, as the create sweep does */
+    return cdb_db_close(&db);
+}
+
+static void enc_rotate_check(void)
+{
+    cdb_enclave_info rec;
+    cdb_page_header ph;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encrotcrash", &cfg, NULL));
+    /* The enclave (file's first object, ID 1) always exists -- it was created and
+     * committed in setup, before the rotation under test. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, 1u, &rec));
+    /* All-or-nothing: the rotation either did not commit (version 1) or committed
+     * whole (version 2, two versions); never a partial/torn record. */
+    TEST_ASSERT_TRUE(rec.cur_version == 1u || rec.cur_version == 2u);
+    TEST_ASSERT_EQUAL_UINT((unsigned)rec.cur_version, rec.version_count);
+    /* The version-1 page decrypts regardless of the rotation outcome: its key is
+     * always retained (version 1 is never dropped). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, 1u));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
+    TEST_ASSERT_EQUAL_MEMORY("v1_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_rotate_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    enc_rotate_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, enc_rotate_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave rotate crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    enc_rotate_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                enc_rotate_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                /* A crash armed within the workload always aborts it before clean
+                 * completion (as the create sweep asserts). */
+                TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, enc_rotate_work());
+                cdb_faultenv_reboot(&fe);
+                enc_rotate_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
 /* M27 Slice C: cdb_db_open_enclave opens from the directory record (spec 14.3.4,
  * 14.3.5). The caller gives only the ID; the record's stored key reference is
  * resolved (no caller reference), and the derived key is authenticated against a
@@ -641,6 +737,60 @@ static void test_enclave_key_rotation(void)
         TEST_ASSERT_EQUAL_MEMORY("v2_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
     }
 
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* S1 (enclave-key rotation persistence): a rotation appends a key version to the
+ * directory record and makes it current (14.3.4 field 17/18); the enclave keeps
+ * every in-use version's key, so a page written under an older version still
+ * decrypts, both in-session and after a reopen. The reopen also proves the rotation
+ * was persisted (the record names version 2 as current). Red->green: before this
+ * slice the old-version read used the current key and failed closed, and a reopen
+ * saw only version 1. */
+static void test_enclave_key_rotation_persist(void)
+{
+    cdb_header h = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_persist", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+
+    /* A page under version 1. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_put(&db, g_enc, ENC_LID, CDB_OP_REPLACE, "v1_payload", 10));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+
+    /* Rotate to version 2, then a page under version 2. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, g_enc, "env://CDB_TEST_ENC_V2"));
+    TEST_ASSERT_EQUAL_INT(2, db.enclaves[0].key_version);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_tx_put(&db, g_enc, ENC_LID + 1u, CDB_OP_REPLACE, "v2_payload", 10));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+
+    /* The OLD version-1 page still decrypts after the rotation (multi-version read):
+     * domain_page_key_for selects the key by the page's recorded version. */
+    {
+        cdb_page_header ph;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
+        TEST_ASSERT_EQUAL_INT(10, ph.payload_len);
+        TEST_ASSERT_EQUAL_MEMORY("v1_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Reopen: the rotation persisted -- the enclave opens at version 2 and still
+     * reads BOTH versions' pages. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_rot_persist", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, g_enc));
+    TEST_ASSERT_EQUAL_INT(2, db.enclaves[0].key_version);
+    {
+        cdb_page_header ph;
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID, page, &ph));
+        TEST_ASSERT_EQUAL_MEMORY("v1_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_read(&db.pager, ENC_LID + 1u, page, &ph));
+        TEST_ASSERT_EQUAL_MEMORY("v2_payload", page + cdb_page_payload_offset(db.pager.fmt), 10);
+    }
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
@@ -1355,6 +1505,7 @@ int main(void)
     RUN_TEST(test_enclave_create_and_roundtrip);
     RUN_TEST(test_enclave_root_pages);
     RUN_TEST(test_enclave_create_crash_sweep);
+    RUN_TEST(test_enclave_rotate_crash_sweep);
     RUN_TEST(test_enclave_open_from_record);
     RUN_TEST(test_enclave_rotation_refuse_open);
     RUN_TEST(test_enclave_open_wrong_root_fails_closed);
@@ -1362,6 +1513,7 @@ int main(void)
     RUN_TEST(test_enclave_open_is_provider_free);
     RUN_TEST(test_master_key_rotation_reopen);
     RUN_TEST(test_enclave_key_rotation);
+    RUN_TEST(test_enclave_key_rotation_persist);
     RUN_TEST(test_rotation_timer_policies);
     RUN_TEST(test_rbac_authorization);
     RUN_TEST(test_commit_identity_signing);
