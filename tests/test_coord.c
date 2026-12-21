@@ -738,6 +738,7 @@ static cdb_status kv_apply(void *ctx, cdb_pager *p, const cdb_delta *d)
     t.type = CDB_PAGE_TYPE_DATA_TEST;
     t.store_id = d->store_id;
     t.domain_id = d->store_id == ENCLAVE ? ENCLAVE : 0u;
+    t.key_version = d->key_version; /* S1: the page keeps the version that encrypted it */
     return cdb_pager_write(p, d->entry_id, &t, val, len + d->len);
 }
 

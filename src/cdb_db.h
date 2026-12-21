@@ -113,6 +113,11 @@ typedef struct cdb_delta {
      * back to the active identity (documented legacy behavior). */
     uint64_t principal;
     int has_principal;
+    /* S1 (enclave-key rotation persistence): the enclave key version in force when
+     * this change was journaled, from the record (0 for a public, domain-0 store).
+     * The apply hook stamps it into the page header (h.key_version) so a page keeps
+     * the version that encrypted it and still decrypts after a later rotation. */
+    uint32_t key_version;
 } cdb_delta;
 
 /* Full-text search (spec 8.10, 14.14; cdb_fts.h). */
@@ -623,13 +628,24 @@ typedef struct cdb_db {
     int scrub_hidden;
     struct {
         uint64_t enclave_id;
-        uint32_t key_version;
-        uint8_t enclave_key[32];
-        uint8_t page_key[32]; /* under this session's salt */
+        uint32_t key_version;       /* the current version; new writes use it */
+        uint8_t enclave_key[32];    /* the current version's raw key */
+        uint8_t page_key[32];       /* current version, under this session's salt */
         uint8_t hash_key[32];
         uint8_t index_key[32];
         uint8_t seal_key[32]; /* HKDF "cdb seal" from enclave_key (audit #72) */
         uint8_t repl_key[32]; /* HKDF "cdb repl" from enclave_key; consumer = next slice */
+        /* S1 (enclave-key rotation persistence): every in-use version's RAW key, so
+         * a page written under an older version still decrypts after a rotation --
+         * the page key is derived from the matching version's raw key + the page's
+         * salt (spec 12.4). Includes the current version. Keyed content hashes /
+         * index tags under old versions are deferred to the compaction slice (S3);
+         * this holds the page-decryption keys only. */
+        struct {
+            uint32_t version;
+            uint8_t enclave_key[32];
+        } kver[CDB_ENCLAVE_KEY_VERSIONS_MAX];
+        unsigned kver_count;
         int in_use;
     } enclaves[16];
     struct {

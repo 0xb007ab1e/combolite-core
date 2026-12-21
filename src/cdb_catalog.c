@@ -698,19 +698,26 @@ static cdb_status encode_enclave(cdb_catalog *cat, const cdb_enclave_info *in, s
     cdb_value_write_int(&w, (int64_t)in->created_commit);
     cdb_value_field(&w, F_FLAGS);
     cdb_value_write_int(&w, (int64_t)in->flags);
-    /* 17: key versions, an array of {1: version, 2: reference}. M27 writes the
-     * one current version; rotation (12.4) appends more, in version order. */
+    /* 17: key versions, an array of {1: version, 2: reference, 3: wrapped key}.
+     * Every in-use version (S1 rotation persistence), in increasing version order;
+     * the writer's sticky error is checked once at the end. */
     cdb_value_field(&w, FE_KEY_VERSIONS);
     cdb_value_begin_array(&w);
-    cdb_value_begin_object(&w);
-    cdb_value_field(&w, FKV_VERSION);
-    cdb_value_write_int(&w, (int64_t)in->cur_version);
-    cdb_value_field(&w, FKV_REF);
-    cdb_value_write_string(&w, in->key_ref, in->key_ref_len);
-    /* 3: the enclave key wrapped under the master key (G4, ADR-0022). */
-    cdb_value_field(&w, FKV_WRAPPED);
-    cdb_value_write_binary(&w, in->wrapped_key, CDB_WRAPPED_KEY_SIZE);
-    cdb_value_end_object(&w);
+    {
+        unsigned vi;
+        for (vi = 0; vi < in->version_count; vi++) {
+            const cdb_enclave_key_version *kv = &in->versions[vi];
+            cdb_value_begin_object(&w);
+            cdb_value_field(&w, FKV_VERSION);
+            cdb_value_write_int(&w, (int64_t)kv->version);
+            cdb_value_field(&w, FKV_REF);
+            cdb_value_write_string(&w, kv->key_ref, kv->key_ref_len);
+            /* 3: that version's enclave key wrapped under the KEK (G4, ADR-0022). */
+            cdb_value_field(&w, FKV_WRAPPED);
+            cdb_value_write_binary(&w, kv->wrapped_key, CDB_WRAPPED_KEY_SIZE);
+            cdb_value_end_object(&w);
+        }
+    }
     cdb_value_end_array(&w);
     cdb_value_field(&w, FE_CUR_VERSION);
     cdb_value_write_int(&w, (int64_t)in->cur_version);
@@ -815,15 +822,19 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
         return s;
     out->rotate_overdue = (uint32_t)iv;
 
-    /* 17: key versions; copy the current version's reference. */
+    /* 17: key versions. Read every in-use version (S1 rotation persistence) into
+     * out->versions[], in order, and mirror the one whose version == cur_version
+     * into the convenience key_ref/wrapped_key fields. */
     if ((s = cdb_value_object_get(&obj, o, FE_KEY_VERSIONS, &arr, &found)) != CDB_OK)
         return s;
     if (!found || arr.type != CDB_TYPE_ARRAY)
         return CDB_E_CORRUPT;
     if ((s = cdb_value_array_iter(&arr, o, &it)) != CDB_OK)
         return s;
+    out->version_count = 0;
     for (;;) {
         cdb_value entry;
+        cdb_enclave_key_version *kvslot;
         int64_t ver;
         if ((s = cdb_value_array_next(&it, &entry, &done)) != CDB_OK)
             return s;
@@ -831,27 +842,41 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
             break;
         if (entry.type != CDB_TYPE_OBJECT)
             return CDB_E_CORRUPT;
+        if (out->version_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
+            return CDB_E_CORRUPT; /* more versions than a record may hold */
+        kvslot = &out->versions[out->version_count];
         if ((s = field_int(&entry, o, FKV_VERSION, &ver)) != CDB_OK)
             return s;
-        if (ver >= 0 && (uint64_t)ver == (uint64_t)out->cur_version) {
-            if ((s = cdb_value_object_get(&entry, o, FKV_REF, &kv, &found)) != CDB_OK)
-                return s;
-            if (!found || kv.type != CDB_TYPE_STRING || kv.payload_len > CDB_ENCLAVE_KEYREF_MAX)
-                return CDB_E_CORRUPT;
-            memcpy(out->key_ref, kv.payload, kv.payload_len);
-            out->key_ref_len = kv.payload_len;
-            /* 3: the wrapped key (G4, ADR-0022). Required: open unwraps it under
-             * the master key, so a current version without it is corrupt. */
-            if ((s = cdb_value_object_get(&entry, o, FKV_WRAPPED, &kv, &found)) != CDB_OK)
-                return s;
-            if (!found || kv.type != CDB_TYPE_BINARY || kv.payload_len != CDB_WRAPPED_KEY_SIZE)
-                return CDB_E_CORRUPT;
-            memcpy(out->wrapped_key, kv.payload, CDB_WRAPPED_KEY_SIZE);
+        if (ver < 0 || ver > 0xFFFFFFFF)
+            return CDB_E_CORRUPT;
+        /* Versions are written in increasing order (encode) and decoded in place;
+         * reject out-of-order / duplicates so the current-version pick is sound. */
+        if (out->version_count > 0 && (uint64_t)ver <= out->versions[out->version_count - 1].version)
+            return CDB_E_CORRUPT;
+        kvslot->version = (uint32_t)ver;
+        if ((s = cdb_value_object_get(&entry, o, FKV_REF, &kv, &found)) != CDB_OK)
+            return s;
+        if (!found || kv.type != CDB_TYPE_STRING || kv.payload_len > CDB_ENCLAVE_KEYREF_MAX)
+            return CDB_E_CORRUPT;
+        memcpy(kvslot->key_ref, kv.payload, kv.payload_len);
+        kvslot->key_ref_len = kv.payload_len;
+        /* 3: that version's wrapped key (G4, ADR-0022). Required: open unwraps it
+         * under the KEK, so a version without it is corrupt. */
+        if ((s = cdb_value_object_get(&entry, o, FKV_WRAPPED, &kv, &found)) != CDB_OK)
+            return s;
+        if (!found || kv.type != CDB_TYPE_BINARY || kv.payload_len != CDB_WRAPPED_KEY_SIZE)
+            return CDB_E_CORRUPT;
+        memcpy(kvslot->wrapped_key, kv.payload, CDB_WRAPPED_KEY_SIZE);
+        out->version_count++;
+        if (kvslot->version == out->cur_version) {
+            memcpy(out->key_ref, kvslot->key_ref, kvslot->key_ref_len);
+            out->key_ref_len = kvslot->key_ref_len;
+            memcpy(out->wrapped_key, kvslot->wrapped_key, CDB_WRAPPED_KEY_SIZE);
             out->has_wrapped = 1;
         }
     }
-    if (out->key_ref_len == 0 || !out->has_wrapped)
-        return CDB_E_CORRUPT; /* the current key version has no reference / wrapped key */
+    if (out->version_count == 0 || out->key_ref_len == 0 || !out->has_wrapped)
+        return CDB_E_CORRUPT; /* no versions, or the current version is absent */
     return CDB_OK;
 }
 
@@ -883,6 +908,12 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     info.key_ref_len = key_ref_len;
     memcpy(info.wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
     info.has_wrapped = 1;
+    /* The one initial key version (S1): encode writes from versions[]. */
+    info.versions[0].version = 1;
+    memcpy(info.versions[0].key_ref, key_ref, key_ref_len);
+    info.versions[0].key_ref_len = key_ref_len;
+    memcpy(info.versions[0].wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
+    info.version_count = 1;
     info.rotate_last = now_ns; /* creation time until the first rotation (14.3.4) */
     info.rotate_interval = rotate_interval;
     info.rotate_overdue = rotate_overdue;
@@ -927,6 +958,59 @@ cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_in
     if ((s = decode_enclave(cat, p, len, out)) != CDB_OK)
         return s;
     return out->id == id ? CDB_OK : CDB_E_CORRUPT;
+}
+
+cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t new_version,
+                                               const char *key_ref, size_t key_ref_len,
+                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE])
+{
+    cdb_enclave_info info;
+    cdb_enclave_key_version *kv;
+    const uint8_t *p;
+    uint8_t ref[REF_SIZE];
+    size_t len, vlen;
+    int found;
+    key k;
+    cdb_status s;
+
+    if (key_ref == NULL || key_ref_len == 0 || key_ref_len > CDB_ENCLAVE_KEYREF_MAX
+        || wrapped_key == NULL)
+        return CDB_E_INVALID_ARG;
+    if ((s = k_object(&k, id)) != CDB_OK)
+        return s;
+    if ((s = get_either(cat, &k, ref, REF_SIZE, &vlen, &found)) != CDB_OK)
+        return s;
+    if (!found)
+        return CDB_E_NOT_FOUND;
+    if (vlen != REF_SIZE)
+        return CDB_E_CORRUPT;
+    if ((s = read_record(cat, ref, &p, &len)) != CDB_OK)
+        return s;
+    if ((s = decode_enclave(cat, p, len, &info)) != CDB_OK)
+        return s;
+    if (info.id != id)
+        return CDB_E_CORRUPT;
+    if (new_version <= info.cur_version)
+        return CDB_E_INVALID_ARG; /* versions only increase (12.4) */
+    if (info.version_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
+        return CDB_E_OVERFLOW; /* no room for another version; retire one first */
+
+    /* Append the new version and make it current; encode may still fail closed with
+     * the writer's OVERFLOW if the larger record cannot fit a catalog page, in which
+     * case nothing is written. Every other field is preserved from the decode. */
+    kv = &info.versions[info.version_count];
+    kv->version = new_version;
+    memcpy(kv->key_ref, key_ref, key_ref_len);
+    kv->key_ref_len = key_ref_len;
+    memcpy(kv->wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
+    info.version_count++;
+    info.cur_version = new_version;
+
+    if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
+        return s;
+    if ((s = write_record(cat, ref, 0, cat->page, len)) != CDB_OK)
+        return s;
+    return finish(cat, cat->pager->catroot.next_object_id);
 }
 
 cdb_status cdb_catalog_put_wrapped_kek(cdb_catalog *cat,

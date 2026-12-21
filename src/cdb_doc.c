@@ -2109,6 +2109,7 @@ static cdb_status replay_tx(cdb_db *db, struct cdb_doc_pool *pool, uint64_t entr
         d.op = r.payload[0];
         d.data = r.payload + 1;
         d.len = r.payload_len - 1u;
+        d.key_version = r.key_version; /* S1: carry the record's enclave key version */
         switch (d.op) {
         case CDB_OP_INSERT:
         case CDB_OP_REPLACE: {
