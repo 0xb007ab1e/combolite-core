@@ -65,7 +65,9 @@ enum {
     FE_CUR_VERSION = 18,  /* current key version (an int) */
     FE_ROOT_PAGES = 19,   /* array of two ints: primary, mirror root page */
     FE_ROTATION = 20,     /* object {1: last rotated, 2: interval, 3: overdue} */
-    FE_HELD_LOG = 21      /* held-log head page (an int) */
+    FE_HELD_LOG = 21,     /* held-log head page (an int) */
+    /* 22 is reserved for a store-move cursor (14.6); enclaves do not move. */
+    FE_BLOB_HASH_KEY = 23 /* stable per-enclave blob content-hash key, wrapped (binary) */
 };
 /* Sub-field IDs inside the nested objects of fields 17 and 20. */
 enum { FKV_VERSION = 1, FKV_REF = 2, FKV_WRAPPED = 3 };
@@ -751,6 +753,10 @@ static cdb_status encode_enclave(cdb_catalog *cat, const cdb_enclave_info *in, s
     cdb_value_end_object(&w);
     cdb_value_field(&w, FE_HELD_LOG);
     cdb_value_write_int(&w, (int64_t)in->held_log);
+    /* 23 (ADR-0028): the stable per-enclave blob content-hash key, wrapped under
+     * the KEK. Version-independent; survives every enclave-key rotation. */
+    cdb_value_field(&w, FE_BLOB_HASH_KEY);
+    cdb_value_write_binary(&w, in->wrapped_blob_hash_key, CDB_WRAPPED_KEY_SIZE);
     cdb_value_end_object(&w);
     *len = cdb_value_writer_len(&w);
     return w.error;
@@ -807,6 +813,18 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
     if ((s = field_int(&obj, o, FE_HELD_LOG, &iv)) != CDB_OK)
         return s;
     out->held_log = (uint64_t)iv;
+
+    /* 23 (ADR-0028): the stable blob content-hash key, wrapped under the KEK.
+     * Required in the new enclave layout (clean break, no migration): a record
+     * without it, or the wrong size, is corrupt. */
+    {
+        cdb_value bk;
+        if ((s = cdb_value_object_get(&obj, o, FE_BLOB_HASH_KEY, &bk, &found)) != CDB_OK)
+            return s;
+        if (!found || bk.type != CDB_TYPE_BINARY || bk.payload_len != CDB_WRAPPED_KEY_SIZE)
+            return CDB_E_CORRUPT;
+        memcpy(out->wrapped_blob_hash_key, bk.payload, CDB_WRAPPED_KEY_SIZE);
+    }
 
     /* 19: root pages [primary, mirror]. */
     if ((s = cdb_value_object_get(&obj, o, FE_ROOT_PAGES, &arr, &found)) != CDB_OK)
@@ -894,6 +912,7 @@ static cdb_status decode_enclave(cdb_catalog *cat, const uint8_t *p, size_t len,
 
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
                                       const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
+                                      const uint8_t wrapped_blob_hash_key[CDB_WRAPPED_KEY_SIZE],
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
                                       uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
                                       uint64_t *id)
@@ -906,6 +925,7 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     cdb_status s;
 
     if (id == NULL || key_ref == NULL || key_ref_len == 0 || wrapped_key == NULL
+        || wrapped_blob_hash_key == NULL
         || key_ref_len > CDB_ENCLAVE_KEYREF_MAX || rotate_overdue > 3u)
         return CDB_E_INVALID_ARG;
     if ((s = ensure_created(cat)) != CDB_OK)
@@ -920,6 +940,7 @@ cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, siz
     info.key_ref_len = key_ref_len;
     memcpy(info.wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
     info.has_wrapped = 1;
+    memcpy(info.wrapped_blob_hash_key, wrapped_blob_hash_key, CDB_WRAPPED_KEY_SIZE); /* ADR-0028 */
     /* The one initial key version (S1): encode writes from versions[]. */
     info.versions[0].version = 1;
     memcpy(info.versions[0].key_ref, key_ref, key_ref_len);

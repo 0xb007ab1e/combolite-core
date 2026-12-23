@@ -105,6 +105,13 @@ typedef struct cdb_enclave_info {
      * the key_ref is kept for provenance (12.6) but is not consulted on open. */
     uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]; /* field 17 version object, sub-field 3 */
     int has_wrapped;                           /* 1 iff wrapped_key is set/decoded */
+    /* S3 (ADR-0028): the stable per-enclave blob content-hash key -- a random key
+     * generated at creation and wrapped under the KEK (field 23), used directly as
+     * the HMAC key for blob content hashing. Version-INDEPENDENT: it never changes
+     * on an enclave-key rotation, so a blob's content hash (stored in every
+     * referencing document's ref) stays valid forever and blobs never pin a key
+     * version. Supersedes the per-version content-hash subkey. Required on decode. */
+    uint8_t wrapped_blob_hash_key[CDB_WRAPPED_KEY_SIZE]; /* field 23 */
     /* S1 (enclave-key rotation persistence): every key version still in use (field
      * 17), in increasing version order. The single key_ref/wrapped_key above mirror
      * the entry whose version == cur_version. version_count >= 1 after decode. */
@@ -190,6 +197,7 @@ uint64_t cdb_catalog_next_store_id(const cdb_catalog *cat);
  * the record; CDB_E_NOT_FOUND for an ID that is not an enclave. */
 cdb_status cdb_catalog_create_enclave(cdb_catalog *cat, const char *key_ref, size_t key_ref_len,
                                       const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
+                                      const uint8_t wrapped_blob_hash_key[CDB_WRAPPED_KEY_SIZE],
                                       uint64_t rotate_interval, uint32_t rotate_overdue,
                                       uint64_t now_ns, uint64_t root_primary, uint64_t root_mirror,
                                       uint64_t *id);

@@ -4565,9 +4565,10 @@ static cdb_status enclave_set_key(cdb_db *db, int idx, const uint8_t raw_key[32]
     memcpy(db->enclaves[idx].enclave_key, raw_key, 32);
     s = cdb_crypto_derive_subkey(raw_key, CDB_SUBKEY_PAGE, db->session_salt,
                                  db->enclaves[idx].page_key);
-    if (s == CDB_OK)
-        s = cdb_crypto_derive_subkey(raw_key, CDB_SUBKEY_CONTENT_HASH, NULL,
-                                     db->enclaves[idx].hash_key);
+    /* ADR-0028: hash_key is NOT derived from the (version) key here -- the blob
+     * content-hash key is the stable per-enclave key, set once from the record's
+     * wrapped field 23 (catalog open/create) or from the attach key (raw attach),
+     * so an enclave-key rotation leaves it unchanged. */
     if (s == CDB_OK)
         s = cdb_crypto_derive_subkey(raw_key, CDB_SUBKEY_INDEX, NULL, db->enclaves[idx].index_key);
     /* CR2 (audit #72 slice 1): derive the SEAL and REPL subkeys from the
@@ -4806,6 +4807,8 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     int free_idx = -1;
     uint8_t raw_key[32];
     uint8_t wrapped[CDB_WRAPPED_KEY_SIZE];
+    uint8_t blob_hash_key[32];                 /* ADR-0028: stable per-enclave blob-hash key */
+    uint8_t blob_hash_wrapped[CDB_WRAPPED_KEY_SIZE];
     uint64_t now_ns, new_id = 0, commit_seq, rp = 0, rm = 0;
     size_t ref_len;
     cdb_status s;
@@ -4864,6 +4867,20 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
         return s;
     }
 
+    /* ADR-0028: generate the stable per-enclave blob content-hash key (random, from
+     * the env CSPRNG) and wrap it under the KEK as well. It is independent of the
+     * enclave key and its version chain, so a later key rotation leaves blob content
+     * hashes -- and the refs that embed them -- valid, and blobs never pin a version. */
+    s = cdb_crypto_random_bytes_env(&db->env, blob_hash_key, sizeof blob_hash_key);
+    if (s == CDB_OK)
+        s = cdb_crypto_wrap_key(db->kek, blob_hash_key, blob_hash_wrapped);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe(raw_key, sizeof raw_key);
+        cdb_crypto_wipe(wrapped, sizeof wrapped);
+        cdb_crypto_wipe(blob_hash_key, sizeof blob_hash_key);
+        return s;
+    }
+
     /* Open the domain in memory first, so the root pages encrypt under its page
      * subkey (the pager's key callback reads the live slot). */
     db->enclaves[free_idx].enclave_id = new_id;
@@ -4880,9 +4897,15 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     cdb_crypto_wipe(raw_key, sizeof raw_key);
     if (s != CDB_OK) {
         cdb_crypto_wipe(wrapped, sizeof wrapped);
+        cdb_crypto_wipe(blob_hash_key, sizeof blob_hash_key);
+        cdb_crypto_wipe(blob_hash_wrapped, sizeof blob_hash_wrapped);
         cdb_crypto_wipe((uint8_t *)&db->enclaves[free_idx], sizeof db->enclaves[free_idx]);
         return s;
     }
+    /* ADR-0028: the stable blob-hash key is the slot's content-hash key (used
+     * directly as the blob HMAC key), set once and never rotated. */
+    memcpy(db->enclaves[free_idx].hash_key, blob_hash_key, 32);
+    cdb_crypto_wipe(blob_hash_key, sizeof blob_hash_key);
     db->enclaves[free_idx].in_use = 1;
 
     /* Write the two enclave root pages (14.3.5), then the directory record that
@@ -4891,9 +4914,10 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
      * record. */
     s = enclave_write_roots(db, new_id, commit_seq, &rp, &rm);
     if (s == CDB_OK)
-        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, wrapped, rotate_interval,
-                                       rotate_overdue, now_ns, rp, rm, &new_id);
+        s = cdb_catalog_create_enclave(&db->catalog, key_ref, ref_len, wrapped, blob_hash_wrapped,
+                                       rotate_interval, rotate_overdue, now_ns, rp, rm, &new_id);
     cdb_crypto_wipe(wrapped, sizeof wrapped);
+    cdb_crypto_wipe(blob_hash_wrapped, sizeof blob_hash_wrapped);
     s = finish_archive_op(db, s);
     if (s != CDB_OK) {
         /* Nothing committed: discard the opened domain so a retry is clean. */
@@ -5072,6 +5096,15 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
             }
         }
     }
+    /* ADR-0028: unwrap the stable blob content-hash key (field 23) under the KEK
+     * into the slot. Version-independent -- set once here, never re-derived on a
+     * rotation. A bad ICV / wrong KEK fails closed, caching nothing. */
+    s = db_enclave_unwrap_stored_key(db->kek, rec.wrapped_blob_hash_key,
+                                     db->enclaves[idx].hash_key);
+    if (s != CDB_OK) {
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+        return CDB_E_SECURITY;
+    }
     db->enclaves[idx].in_use = 1;
 
     /* Authenticate: a correct key decrypts and verifies a root page. A wrong key
@@ -5145,6 +5178,12 @@ static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char
     s = enclave_set_key(db, idx, raw_key);
     if (s == CDB_OK) /* S1: the raw path holds the single current version */
         s = enclave_record_version(db, idx, db->enclaves[idx].key_version, raw_key);
+    /* ADR-0028: a raw attached domain has no directory record and thus no stable
+     * blob-hash key, so derive its content-hash key from the attach key directly
+     * (as before). Raw domains are in-memory only and do not rotate-persist. */
+    if (s == CDB_OK)
+        s = cdb_crypto_derive_subkey(raw_key, CDB_SUBKEY_CONTENT_HASH, NULL,
+                                     db->enclaves[idx].hash_key);
 
     cdb_crypto_wipe(raw_key, sizeof raw_key);
 
@@ -5643,33 +5682,9 @@ static const uint8_t *get_enclave_hash_key(cdb_db *db, uint64_t store_id)
     return i < 0 ? NULL : db->enclaves[i].hash_key;
 }
 
-/* S3 (multi-version keyed content hash): the content-hash subkey of the key
- * version that hashed a blob in this enclave store. A blob's HMAC (12.4) was keyed
- * by the enclave content-hash subkey current when it was written; after a key
- * rotation that is no longer the current subkey, so verifying under the current one
- * would fail. Every page of the blob records its key version (S1), so the caller
- * recovers it from the first page and derives the matching subkey here: the live
- * slot's cached subkey for the current version, else derived from that version's
- * retained raw key (12.4 "a lookup computes ... under every version still in use",
- * resolved directly since the page names the version). A public store has no keyed
- * hash; a version the enclave no longer holds fails closed (CDB_E_SECURITY). */
-static cdb_status enclave_hash_key_for_version(cdb_db *db, uint64_t store_id, uint32_t version,
-                                               uint8_t out[32])
-{
-    int i = enclave_index(db, store_domain(db, store_id));
-    unsigned v;
-    if (i < 0)
-        return CDB_E_SECURITY;
-    if (version == db->enclaves[i].key_version) {
-        memcpy(out, db->enclaves[i].hash_key, 32);
-        return CDB_OK;
-    }
-    for (v = 0; v < db->enclaves[i].kver_count; v++)
-        if (db->enclaves[i].kver[v].version == version)
-            return cdb_crypto_derive_subkey(db->enclaves[i].kver[v].enclave_key,
-                                            CDB_SUBKEY_CONTENT_HASH, NULL, out);
-    return CDB_E_SECURITY; /* the blob names a version this enclave does not hold */
-}
+/* ADR-0028 supersedes the former per-version content-hash recovery: the blob
+ * content hash is keyed by the enclave's stable blob-hash key (get_enclave_hash_key),
+ * so no version-specific subkey derivation is needed on read. */
 
 static cdb_status db_blob_write_begin_in(cdb_db *db, uint64_t store_id, uint8_t *scratch,
                                          cdb_blob_writer *w);
@@ -5694,11 +5709,13 @@ static cdb_status db_blob_write_begin_in(cdb_db *db, uint64_t store_id, uint8_t 
     cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
+    /* ADR-0028: the content HMAC is keyed by the enclave's stable blob-hash key. */
     hkey = get_enclave_hash_key(db, store_id);
     s = cdb_blob_write_begin(&db->pager, store_id, scratch, hkey, w);
-    /* S3: stamp the blob's pages with the enclave's current key version, so a read
-     * after a later rotation can recover the content-hash subkey that keyed its
-     * HMAC. Public store (no enclave) stays version 0. */
+    /* Stamp the blob's pages with the enclave's current key version so each page
+     * DECRYPTS under the matching version page key after a rotation (page AEAD is
+     * still version-keyed; only the content hash is now version-independent).
+     * Public store (no enclave) stays version 0. */
     if (s == CDB_OK) {
         ei = enclave_index(db, store_domain(db, store_id));
         w->key_version = ei < 0 ? 0u : db->enclaves[ei].key_version;
@@ -5759,32 +5776,14 @@ static cdb_status db_blob_read_begin_in(cdb_db *db, uint64_t store_id, const cdb
                                         uint8_t *page_buf, int verify_hash, cdb_blob_reader *r)
 {
     const uint8_t *hkey;
-    uint8_t vhash[32];
-    cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
+    /* ADR-0028: a blob's content HMAC is keyed by the enclave's STABLE blob-hash
+     * key (version-independent), so the slot's hash_key verifies the blob whatever
+     * key version wrote it -- no first-page peek, no per-version subkey recovery.
+     * A public store has no key (hkey NULL): the content hash is a plain SHA-256. */
     hkey = get_enclave_hash_key(db, store_id);
-    /* S3: a blob's content HMAC is keyed by the enclave content-hash subkey of the
-     * version that wrote it. The first page records that version (S1); recover it
-     * and derive the matching subkey so a blob written before a key rotation still
-     * verifies. Empty blob (no page) or public store: nothing to version. The header
-     * is authenticated-not-encrypted, so the peek needs no key. */
-    if (hkey != NULL && verify_hash != CDB_BLOB_NO_VERIFY && ref->first_page != 0) {
-        cdb_page_header h;
-        int committed;
-        s = cdb_pager_peek(&db->pager, ref->first_page, page_buf, &h, &committed);
-        if (s == CDB_OK) {
-            s = enclave_hash_key_for_version(db, store_id, h.key_version, vhash);
-            if (s != CDB_OK)
-                return s; /* version the enclave no longer holds -> fail closed */
-            hkey = vhash;
-        } else if (s != CDB_E_NOT_FOUND) {
-            return s;
-        }
-    }
-    s = cdb_blob_read_begin(&db->pager, store_id, ref, page_buf, verify_hash, hkey, r);
-    cdb_crypto_wipe(vhash, sizeof vhash); /* the reader copied it into its HMAC state */
-    return s;
+    return cdb_blob_read_begin(&db->pager, store_id, ref, page_buf, verify_hash, hkey, r);
 }
 
 cdb_status cdb_db_blob_read_chunk(cdb_blob_reader *r, void *dest, size_t cap, size_t *out_len)

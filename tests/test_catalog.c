@@ -142,26 +142,31 @@ static void test_create_get_enclave(void)
     /* G4 (ADR-0022): create now persists the enclave key wrapped under the KEK;
      * the catalog layer stores the blob opaquely, so a fixed pattern suffices. */
     uint8_t wk[CDB_WRAPPED_KEY_SIZE];
+    uint8_t bhk[CDB_WRAPPED_KEY_SIZE]; /* ADR-0028: wrapped stable blob-hash key (opaque here) */
     memset(wk, 0xA5, sizeof wk);
+    memset(bhk, 0x5A, sizeof bhk);
 
     /* Argument guards (complete mediation, fail-closed). */
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_catalog_create_enclave(&cat, NULL, 0u, wk, 0u, 0u, 0u, 0u, 0u, &e1));
+                          cdb_catalog_create_enclave(&cat, NULL, 0u, wk, bhk, 0u, 0u, 0u, 0u, 0u, &e1));
     TEST_ASSERT_EQUAL_INT(CDB_E_INVALID_ARG,
-                          cdb_catalog_create_enclave(&cat, "x", 0u, wk, 0u, 0u, 0u, 0u, 0u, &e1));
+                          cdb_catalog_create_enclave(&cat, "x", 0u, wk, bhk, 0u, 0u, 0u, 0u, 0u, &e1));
     TEST_ASSERT_EQUAL_INT( /* wrapped key NULL */
         CDB_E_INVALID_ARG,
-        cdb_catalog_create_enclave(&cat, "x", 1u, NULL, 0u, 0u, 0u, 0u, 0u, &e1));
+        cdb_catalog_create_enclave(&cat, "x", 1u, NULL, bhk, 0u, 0u, 0u, 0u, 0u, &e1));
+    TEST_ASSERT_EQUAL_INT( /* wrapped blob-hash key NULL */
+        CDB_E_INVALID_ARG,
+        cdb_catalog_create_enclave(&cat, "x", 1u, wk, NULL, 0u, 0u, 0u, 0u, 0u, &e1));
     TEST_ASSERT_EQUAL_INT(
         CDB_E_INVALID_ARG,
-        cdb_catalog_create_enclave(&cat, "x", 1u, wk, 0u, 4u, 0u, 0u, 0u, &e1)); /* overdue>3 */
+        cdb_catalog_create_enclave(&cat, "x", 1u, wk, bhk, 0u, 4u, 0u, 0u, 0u, &e1)); /* overdue>3 */
 
     /* Field 19 (root pages) round-trips: e1 names pages 11/12, e2 has none yet. */
-    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_create_enclave(&cat, "vault://k1", 10u, wk, 86400u, 2u,
-                                                             123u, 11u, 12u, &e1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_create_enclave(&cat, "vault://k1", 10u, wk, bhk, 86400u,
+                                                             2u, 123u, 11u, 12u, &e1));
     TEST_ASSERT_EQUAL_UINT64(1, e1); /* 0 is the catalog itself */
     TEST_ASSERT_EQUAL_INT(
-        CDB_OK, cdb_catalog_create_enclave(&cat, "env://k2", 8u, wk, 0u, 0u, 7u, 0u, 0u, &e2));
+        CDB_OK, cdb_catalog_create_enclave(&cat, "env://k2", 8u, wk, bhk, 0u, 0u, 7u, 0u, 0u, &e2));
     TEST_ASSERT_EQUAL_UINT64(2, e2);
 
     /* A store drawn next shares the counter -- no ID reuse across kinds. */
@@ -181,6 +186,7 @@ static void test_create_get_enclave(void)
     TEST_ASSERT_EQUAL_UINT64(12u, info.root_mirror);
     TEST_ASSERT_EQUAL_INT(1, info.has_wrapped); /* G4: field 17 sub-field 3 */
     TEST_ASSERT_EQUAL_MEMORY(wk, info.wrapped_key, CDB_WRAPPED_KEY_SIZE);
+    TEST_ASSERT_EQUAL_MEMORY(bhk, info.wrapped_blob_hash_key, CDB_WRAPPED_KEY_SIZE); /* ADR-0028 */
     TEST_ASSERT_EQUAL_UINT64(0u, info.held_log);
     TEST_ASSERT_TRUE(info.created_commit > 0u);
 

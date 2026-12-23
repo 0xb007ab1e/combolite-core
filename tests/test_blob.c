@@ -528,12 +528,12 @@ static void test_db_blob_enclave(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
-/* S3 (multi-version keyed content hash): a blob's content HMAC is keyed by the
- * enclave content-hash subkey of the version that wrote it. After a key rotation
- * the blob must still verify -- the read recovers the version from the first page's
- * recorded key version (S1) and derives that version's subkey. Red->green: before
- * this slice the read used the current (post-rotation) subkey and failed HMAC
- * verification. */
+/* ADR-0028: a blob's content HMAC is keyed by the enclave's STABLE blob-hash key,
+ * which does NOT change on a key rotation, so a blob written before a rotation still
+ * verifies afterward with no per-version recovery. (This raw-attached domain has no
+ * directory record, so its stable hash key is derived once from the attach key and
+ * left untouched by the rotation; catalog enclaves use the wrapped field-23 key --
+ * see test_enclave_blob_stable_hash.) Page AEAD is still version-keyed. */
 static void test_db_blob_enclave_rotation(void)
 {
     cdb_header h = settings();

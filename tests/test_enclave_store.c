@@ -51,6 +51,8 @@ static cdb_db db;
 
 static uint8_t out[PAGE];
 static char summary_out[PAGE];
+static uint8_t blob_scratch[PAGE]; /* ADR-0028: blob write scratch (one page) */
+static uint8_t blob_pagebuf[PAGE]; /* ADR-0028: blob read page buffer (one page) */
 
 static void init_env(void)
 {
@@ -485,6 +487,69 @@ static void test_enclave_overdue_warn_allows_writes(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* ADR-0028: an enclave's blob content hash is keyed by the STABLE per-enclave
+ * blob-hash key (field 23), not the rotating per-version subkey. Two observable,
+ * red->green consequences proven here:
+ *  - Same content written before and after a key rotation hashes to the SAME ref
+ *    (stable key). Under the superseded per-version scheme (ADR-0024) the second
+ *    blob, written under version 2, would hash differently -- this assertion would
+ *    be red.
+ *  - A blob survives close + reopen: the stable key is unwrapped from the directory
+ *    record on open, with no in-session version recovery, and the old-version blob
+ *    still verifies and reads intact. */
+static void test_enclave_blob_stable_hash(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0;
+    cdb_blob_writer w;
+    cdb_blob_reader r;
+    cdb_blob_ref ref1, ref2;
+    const char *doc = "ADR-0028 stable-hash blob content across an enclave key rotation.";
+    size_t len = strlen(doc);
+    char obuf[128];
+    size_t n = 0;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encblob", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+
+    /* A blob written under key version 1. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_begin(&db, enc, blob_scratch, &w));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_chunk(&w, doc, len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_end(&w, &ref1));
+    TEST_ASSERT_TRUE(ref1.flags & 0x02u); /* enclave bit */
+
+    /* Rotate to version 2 (random new key). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enc, NULL));
+
+    /* Same content after the rotation -> identical hash (stable blob-hash key).
+     * Per-version keying (superseded) would make this differ. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_begin(&db, enc, blob_scratch, &w));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_chunk(&w, doc, len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_end(&w, &ref2));
+    TEST_ASSERT_EQUAL_MEMORY(ref1.hash, ref2.hash, CDB_CRYPTO_HASH_SIZE);
+
+    /* The v1 blob still verifies after the rotation. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_begin(&db, enc, &ref1, blob_pagebuf, 1, &r));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_chunk(&r, obuf, sizeof obuf, &n));
+    TEST_ASSERT_EQUAL_UINT64(len, n);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_end(&r));
+
+    /* Close + reopen: the stable key is unwrapped from record field 23, so the
+     * old-version blob still reads intact with no in-session derivation. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encblob", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    n = 0;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_begin(&db, enc, &ref1, blob_pagebuf, 1, &r));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_chunk(&r, obuf, sizeof obuf, &n));
+    TEST_ASSERT_EQUAL_UINT64(len, n);
+    obuf[n] = '\0';
+    TEST_ASSERT_EQUAL_STRING(doc, obuf);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_end(&r));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -494,5 +559,6 @@ int main(void)
     RUN_TEST(test_enclave_document_crash_sweep);
     RUN_TEST(test_enclave_overdue_refuses_writes);
     RUN_TEST(test_enclave_overdue_warn_allows_writes);
+    RUN_TEST(test_enclave_blob_stable_hash);
     return UNITY_END();
 }

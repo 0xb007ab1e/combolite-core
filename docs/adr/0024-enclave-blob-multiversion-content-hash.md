@@ -1,6 +1,6 @@
 # 0024 — Enclave blob multi-version content hash (M27 S3a)
 
-- **Status:** Proposed (human review)
+- **Status:** Superseded by [0028](0028-enclave-blob-hash-version-independent.md) (the per-version blob hash pinned the writing version and blocked compaction; replaced by a stable, version-independent blob-hash key)
 - **Date:** 2026-12-21
 - **Spec:** 12.4 (key rotation — "a lookup computes the tag or hash under every version still in use"), 12.2 (unsalted subkeys), 14.2.5 (per-page key version)
 - **Builds on:** [0023](0023-enclave-key-rotation-persistence.md) (S1 — per-page key version + retained versions), [0022](0022-kek-envelope-enclave-key-wrapping.md), [0019](0019-aes-key-wrap-for-enclave-keys.md).
