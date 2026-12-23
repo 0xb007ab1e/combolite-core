@@ -22,6 +22,7 @@
 
 #include "unity.h"
 #include "combolite/cdb_value.h"
+#include "cdb_catalog.h"
 #include "cdb_db.h"
 #include "cdb_doc.h"
 #include "cdb_faultdev.h"
@@ -550,6 +551,229 @@ static void test_enclave_blob_stable_hash(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* A canonical one-field document body (spec 14.9.3) for the compaction tests. */
+static size_t compact_body(uint8_t *buf, size_t cap, const char *s)
+{
+    cdb_value_writer w;
+    cdb_value_writer_init(&w, buf, cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, 1);
+    cdb_value_write_string(&w, s, strlen(s));
+    cdb_value_end_object(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, w.error);
+    return cdb_value_writer_len(&w);
+}
+
+/* S3b compaction (ADR-0029): a document written under each of three key versions,
+ * then compacted, is re-encrypted to the current version so the two older versions
+ * retire from both the directory record and the in-memory slot, while every document
+ * still reads -- in-session and across a reopen. Red->green: neutering the
+ * re-encryption write leaves old-version pages behind while their versions retire,
+ * so the old documents become undecryptable and the reads go red. */
+static void test_enclave_compaction(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u, store = 0u, a = 0u, b = 0u, c = 0u;
+    uint8_t body[128];
+    size_t body_len, blen = 0u, slen = 0u;
+    cdb_enclave_info info;
+
+    body_len = compact_body(body, sizeof body, "compaction-doc");
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccompact", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_store_in_enclave(&db, "s", 1, CDB_MODEL_DOCUMENT, enc, &store));
+
+    /* Doc A under key version 1. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, store, "a", 1, body, body_len, &a));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    /* Rotate to v2, doc B. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enc, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, store, "b", 1, body, body_len, &b));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    /* Rotate to v3, doc C. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enc, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, store, "c", 1, body, body_len, &c));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+
+    TEST_ASSERT_EQUAL_UINT32(3u, db.enclaves[0].key_version);
+    TEST_ASSERT_TRUE(db.enclaves[0].kver_count >= 3u); /* holds v1, v2, v3 */
+
+    /* Compact: re-encrypt every non-current page to v3, retire v1 and v2. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_compact_enclave(&db, enc, blob_pagebuf, sizeof blob_pagebuf));
+    TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)db.enclaves[0].kver_count); /* only current remains */
+
+    /* All three documents still read in-session (now under v3). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, a, 0u, out, sizeof out, &blen, summary_out,
+                                              sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_MEMORY(body, out, body_len);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, b, 0u, out, sizeof out, &blen, summary_out,
+                                              sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_MEMORY(body, out, body_len);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, c, 0u, out, sizeof out, &blen, summary_out,
+                                              sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_MEMORY(body, out, body_len);
+
+    /* The record retired v1 and v2: reopen, check the version table shrank, and every
+     * document still decrypts under the single surviving version. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccompact", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, enc, &info));
+    TEST_ASSERT_EQUAL_UINT32(3u, info.cur_version);
+    TEST_ASSERT_EQUAL_UINT32(1u, (uint32_t)info.version_count); /* v1 and v2 retired */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, a, 0u, out, sizeof out, &blen, summary_out,
+                                              sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_MEMORY(body, out, body_len);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, c, 0u, out, sizeof out, &blen, summary_out,
+                                              sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_MEMORY(body, out, body_len);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* S3b auto-on-cap: a key rotation that would overflow the bounded version table
+ * auto-compacts (re-encrypt + retire) and then succeeds. Before S3b the rotation at
+ * the cap returned CDB_E_OUT_OF_BUDGET; here many more rotations than the cap all
+ * succeed, and the live version table stays within the bound. */
+static void test_enclave_rotation_autocompacts_at_cap(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u;
+    unsigned i;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encautocap", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+    for (i = 0; i < CDB_ENCLAVE_KEY_VERSIONS_MAX + 4u; i++)
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enc, NULL));
+    TEST_ASSERT_TRUE(db.enclaves[0].kver_count <= CDB_ENCLAVE_KEY_VERSIONS_MAX);
+    /* v1 at create + one per rotation. */
+    TEST_ASSERT_EQUAL_UINT32((uint32_t)(1u + CDB_ENCLAVE_KEY_VERSIONS_MAX + 4u),
+                             db.enclaves[0].key_version);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* ------------------------------------------------------------ compaction sweep */
+
+/* S3b compaction is a new multi-commit write sequence (a batch of page
+ * re-encryptions, then one retire commit per old version). Crashing it at every
+ * mutating op in every fault mode must leave the enclave consistent: because every
+ * page is moved off a version BEFORE that version is retired, no live page is ever
+ * left under a dropped key -- so recovery ALWAYS reads every document whole and
+ * correct (compaction re-encrypts, it never drops data), and a re-compaction after
+ * recovery completes (idempotent). The REORDER mode exposes a missing barrier. */
+static uint64_t cmp_enc, cmp_store, cmp_a, cmp_b, cmp_c;
+
+static void cmp_setup(void)
+{
+    cdb_header hh = settings();
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccompcrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &cmp_enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_store_in_enclave(&db, "s", 1, CDB_MODEL_DOCUMENT, cmp_enc, &cmp_store));
+    /* Three documents across three key versions, all durable: the sweep crashes the
+     * compaction, not the inserts. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_doc_insert(&db, cmp_store, "a", 1, cs_body, cs_body_len, &cmp_a));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, cmp_enc, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_doc_insert(&db, cmp_store, "b", 1, cs_body, cs_body_len, &cmp_b));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, cmp_enc, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_doc_insert(&db, cmp_store, "c", 1, cs_body, cs_body_len, &cmp_c));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status cmp_work(void)
+{
+    cdb_status s;
+    if ((s = cdb_db_open(&db, &env, "enccompcrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_open_enclave(&db, cmp_enc)) != CDB_OK)
+        return s; /* db left open for the reboot */
+    if ((s = cdb_db_compact_enclave(&db, cmp_enc, blob_pagebuf, sizeof blob_pagebuf)) != CDB_OK)
+        return s;
+    return cdb_db_close(&db);
+}
+
+static void cmp_read_one(uint64_t id)
+{
+    uint8_t body[256];
+    char sum[64];
+    size_t blen = 0u, slen = 0u;
+    TEST_ASSERT_EQUAL_INT_MESSAGE(
+        CDB_OK,
+        cdb_doc_get(&db, cmp_store, id, 0u, body, sizeof body, &blen, sum, sizeof sum, &slen, NULL),
+        "compaction must not lose a document at any crash point");
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)cs_body_len, (uint64_t)blen);
+    TEST_ASSERT_EQUAL_MEMORY(cs_body, body, blen);
+}
+
+static void cmp_check(void)
+{
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "enccompcrash", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, cmp_enc));
+    cmp_read_one(cmp_a);
+    cmp_read_one(cmp_b);
+    cmp_read_one(cmp_c);
+    /* Idempotent: re-compacting after recovery completes and the data still reads. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_compact_enclave(&db, cmp_enc, blob_pagebuf, sizeof blob_pagebuf));
+    cmp_read_one(cmp_a);
+    cmp_read_one(cmp_c);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_compaction_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    cs_build_body();
+    cmp_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cmp_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave compaction crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    cmp_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                cmp_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                (void)cmp_work();
+                cdb_faultenv_reboot(&fe);
+                cmp_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -560,5 +784,8 @@ int main(void)
     RUN_TEST(test_enclave_overdue_refuses_writes);
     RUN_TEST(test_enclave_overdue_warn_allows_writes);
     RUN_TEST(test_enclave_blob_stable_hash);
+    RUN_TEST(test_enclave_compaction);
+    RUN_TEST(test_enclave_rotation_autocompacts_at_cap);
+    RUN_TEST(test_enclave_compaction_crash_sweep);
     return UNITY_END();
 }

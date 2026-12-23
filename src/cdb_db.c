@@ -4794,6 +4794,145 @@ cdb_status cdb_db_drop_enclave(cdb_db *db, uint64_t enclave_id)
     return r;
 }
 
+/* S3b compaction. The number of pages re-encrypted per archive commit: bounds the
+ * dirty set a single commit flushes (Efficiency) while keeping the walk resumable. */
+#define CDB_COMPACT_BATCH 64u
+
+/* Re-encrypt every committed page of enclave `enclave_id` written under a key
+ * version other than `current` so it is sealed under `current` instead, in bounded
+ * archive commits (spec 12.4). page_buf holds one page (p->page_size). A page's AEAD
+ * is version-keyed, so a read decrypts it under its recorded version (retained in
+ * kver[], ADR-0023) and it is rewritten under the current version; the logical
+ * content is unchanged -- including any blob content hash, which ADR-0028 made
+ * version-independent, so re-encrypting a blob page keeps its ref valid.
+ *
+ * Crash safety: each batch commit is all-or-nothing, and every version is still held
+ * (retirement happens only after the whole walk), so a crash leaves every page
+ * decryptable and a re-run converts the remainder -- idempotent. The scan peeks
+ * headers (authenticated-not-encrypted, no key) before taking the baton; the commit
+ * phase re-reads under the baton and tolerates a page freed or already-current in
+ * between (a concurrent writer only ever writes the current version). */
+static cdb_status db_reencrypt_to_current(cdb_db *db, uint64_t enclave_id, uint32_t current,
+                                          uint8_t *page_buf)
+{
+    cdb_pager *p = &db->pager;
+    size_t off = cdb_page_payload_offset(p->fmt);
+    uint64_t lid = 1;
+    cdb_status s;
+
+    while (lid < p->next_lid) {
+        uint64_t hits[CDB_COMPACT_BATCH];
+        unsigned n = 0, i;
+        for (; lid < p->next_lid && n < CDB_COMPACT_BATCH; lid++) {
+            cdb_page_header h;
+            int committed;
+            s = cdb_pager_peek(p, lid, page_buf, &h, &committed);
+            if (s == CDB_E_NOT_FOUND)
+                continue;
+            if (s != CDB_OK)
+                return s;
+            if (committed && h.domain_id == enclave_id && h.key_version != current)
+                hits[n++] = lid;
+        }
+        if (n == 0)
+            continue;
+        if ((s = catalog_ready(db)) != CDB_OK)
+            return s;
+        for (i = 0; i < n; i++) {
+            cdb_page_header h;
+            s = cdb_pager_read(p, hits[i], page_buf, &h); /* decrypt under the old version */
+            if (s == CDB_E_NOT_FOUND)
+                continue; /* freed between scan and now */
+            if (s == CDB_OK && h.domain_id == enclave_id && h.key_version != current) {
+                h.key_version = current; /* re-seal under the current version */
+                s = cdb_pager_write(p, hits[i], &h, page_buf + off, h.payload_len);
+            }
+            if (s != CDB_OK)
+                return finish_archive_op(db, s);
+        }
+        if ((s = finish_archive_op(db, CDB_OK)) != CDB_OK)
+            return s;
+    }
+    return CDB_OK;
+}
+
+/* Compact an open enclave (S3b, spec 12.4): re-encrypt every page still written
+ * under a non-current key version to the current one, then retire every non-current
+ * version from the directory record and the in-memory slot, freeing room in the
+ * bounded version table (`CDB_ENCLAVE_KEY_VERSIONS_MAX`). page_buf must hold at
+ * least p->page_size bytes (caller-owned, as for the blob API). The enclave must be
+ * open. A raw attached domain (no directory record) prunes its slot only.
+ *
+ * Ordering is the crash-safety invariant: all pages move off a version BEFORE it is
+ * retired, so no live page is ever left under a retired (dropped) key. */
+static cdb_status db_compact_enclave_in(cdb_db *db, uint64_t enclave_id, uint8_t *page_buf,
+                                        size_t page_buf_len)
+{
+    int idx;
+    uint32_t current;
+    uint32_t stale[CDB_ENCLAVE_KEY_VERSIONS_MAX];
+    unsigned nstale = 0, vi, j;
+    int has_record;
+    cdb_enclave_info tmp;
+    cdb_status s;
+
+    if (db == NULL || enclave_id == 0 || page_buf == NULL)
+        return CDB_E_INVALID_ARG;
+    if (page_buf_len < db->pager.page_size)
+        return CDB_E_BUFFER_TOO_SMALL;
+    idx = enclave_index(db, enclave_id);
+    if (idx < 0)
+        return CDB_E_NOT_FOUND; /* not open */
+    current = db->enclaves[idx].key_version;
+    if (db->enclaves[idx].kver_count <= 1u)
+        return CDB_OK; /* only the current version is held: nothing to compact */
+
+    /* 1. Re-encrypt every non-current enclave page to the current version. */
+    if ((s = db_reencrypt_to_current(db, enclave_id, current, page_buf)) != CDB_OK)
+        return s;
+
+    /* 2. Retire every non-current version. Collect them first (the slot is mutated
+     * below), then prune each from the record (a catalog-backed enclave) in its own
+     * commit. Pages are all current now, so no retired version is still referenced. */
+    for (vi = 0; vi < db->enclaves[idx].kver_count; vi++)
+        if (db->enclaves[idx].kver[vi].version != current)
+            stale[nstale++] = db->enclaves[idx].kver[vi].version;
+    has_record = (cdb_catalog_get_enclave(&db->catalog, enclave_id, &tmp) == CDB_OK);
+    for (j = 0; j < nstale; j++) {
+        if (has_record) {
+            s = finish_archive_op(db,
+                                  cdb_catalog_retire_enclave_key_version(&db->catalog, enclave_id,
+                                                                         stale[j]));
+            if (s != CDB_OK)
+                return s;
+        }
+    }
+
+    /* 3. Shrink the in-memory slot's kver[] to hold only the current version, wiping
+     * the retired versions' retained raw keys. */
+    for (vi = 0; vi < db->enclaves[idx].kver_count; vi++)
+        if (db->enclaves[idx].kver[vi].version == current) {
+            if (vi != 0)
+                db->enclaves[idx].kver[0] = db->enclaves[idx].kver[vi];
+            break;
+        }
+    for (vi = 1; vi < db->enclaves[idx].kver_count; vi++)
+        cdb_crypto_wipe(db->enclaves[idx].kver[vi].enclave_key, 32);
+    db->enclaves[idx].kver_count = 1u;
+    tx_note_nonjournaled(db); /* #67: non-journaled in-memory enclave state change */
+    return CDB_OK;
+}
+
+cdb_status cdb_db_compact_enclave(cdb_db *db, uint64_t enclave_id, uint8_t *page_buf,
+                                  size_t page_buf_len)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_compact_enclave_in(db, enclave_id, page_buf, page_buf_len);
+    cdb_db_unlock(db);
+    return r;
+}
+
 /* M27 (spec 12.8, 14.3.4): an enclave is now a persistent catalog object. Its
  * ID is assigned from the shared object counter, not by the caller; a public
  * directory record (the key reference, rotation state, and -- from a later
@@ -5306,10 +5445,26 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
     if (idx == -1)
         return CDB_E_NOT_FOUND;
     /* Bound the version table up front (S1): a rotation the catalog would reject for
-     * overflow must not derive a key it cannot persist. Retire an old version first
-     * (deferred to the compaction slice, S3). */
-    if (db->enclaves[idx].kver_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
-        return CDB_E_OUT_OF_BUDGET;
+     * overflow must not derive a key it cannot persist. S3b auto-compaction makes
+     * room by re-encrypting every non-current page to the current version and
+     * retiring the old versions, dropping the slot to a single version. It needs one
+     * page of scratch; the env allocator backs it (host) -- with no allocator (pure
+     * MCU) the caller must compact explicitly first with its own buffer, so the cap
+     * is still reported as CDB_E_OUT_OF_BUDGET. */
+    if (db->enclaves[idx].kver_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX) {
+        uint8_t *pb;
+        if (db->env.ops == NULL || db->env.ops->alloc == NULL || db->env.ops->free == NULL)
+            return CDB_E_OUT_OF_BUDGET;
+        pb = db->env.ops->alloc(db->env.ctx, db->pager.page_size);
+        if (pb == NULL)
+            return CDB_E_OUT_OF_BUDGET;
+        s = db_compact_enclave_in(db, enclave_id, pb, db->pager.page_size);
+        db->env.ops->free(db->env.ctx, pb);
+        if (s != CDB_OK)
+            return s;
+        if (db->enclaves[idx].kver_count >= CDB_ENCLAVE_KEY_VERSIONS_MAX)
+            return CDB_E_OUT_OF_BUDGET; /* compaction freed nothing: fail closed */
+    }
 
     if (new_enclave_key_uri != NULL) {
         s = cdb_crypto_resolve_key(new_enclave_key_uri, db->is_production, db->key_provider,

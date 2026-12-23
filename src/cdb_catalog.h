@@ -217,6 +217,11 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
                                                const char *key_ref, size_t key_ref_len,
                                                const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
                                                uint64_t now_ns);
+/* Retire a non-current key version (S3b): remove its field-17 entry in one commit.
+ * The caller re-encrypts pages off the version to the current one first. Never the
+ * current version (CDB_E_INVALID_ARG); CDB_E_NOT_FOUND if the version is already
+ * gone; at least one entry always remains. */
+cdb_status cdb_catalog_retire_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t version);
 /* Mark an enclave dropped (sets CDB_ENCLAVE_DROPPED in its directory record, one
  * commit; record + ID retained, pages not reclaimed). Not-an-enclave or
  * already-dropped -> CDB_E_NOT_FOUND. */
