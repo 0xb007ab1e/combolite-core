@@ -584,7 +584,7 @@ cdb_status cdb_catalog_create_store(cdb_catalog *cat, const char *name, size_t l
  * the store record are durable together or not at all. */
 static cdb_status create_store_impl(cdb_catalog *cat, const char *name, size_t len, uint32_t model,
                                     const void *vector, size_t vector_len, uint32_t page_log2,
-                                    uint64_t *id)
+                                    uint64_t domain_id, uint64_t *id)
 {
     cdb_store_info info;
     uint8_t ref[REF_SIZE], idv[8];
@@ -628,6 +628,7 @@ static cdb_status create_store_impl(cdb_catalog *cat, const char *name, size_t l
     memcpy(info.name, name, len);
     info.name_len = len;
     info.model = model;
+    info.domain_id = domain_id; /* 0 = public; nonzero = the store lives in that enclave domain */
     info.page_log2 = page_log2;
     info.next_field_id = 1;
     /* The archive commit sequence that finish() below will produce. */
@@ -656,7 +657,18 @@ cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_
 {
     /* The default page size: behaviour is byte-for-byte as before C3. */
     return create_store_impl(cat, name, len, model, vector, vector_len,
-                             cat->pager->hs.record.default_page_log2, id);
+                             cat->pager->hs.record.default_page_log2, 0, id);
+}
+
+cdb_status cdb_catalog_create_store_domained(cdb_catalog *cat, const char *name, size_t len,
+                                             uint32_t model, uint64_t domain_id, uint64_t *id)
+{
+    /* As create_store, but the store records domain_id so every page it writes is
+     * encrypted at rest under that enclave domain's key (spec 1.4/4.4, M27 CR5).
+     * Default page size; the caller (cdb_db_create_store_in_enclave) has already
+     * validated the domain is a live, open enclave. */
+    return create_store_impl(cat, name, len, model, NULL, 0,
+                             cat->pager->hs.record.default_page_log2, domain_id, id);
 }
 
 cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, size_t len,
@@ -671,7 +683,7 @@ cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, si
      * mutation -- no store, no zone. */
     if (page_log2 < CDB_PAGER_ZONE_PAGE_LOG2_MIN || page_log2 > CDB_PAGER_ZONE_PAGE_LOG2_MAX)
         return CDB_E_INVALID_ARG;
-    return create_store_impl(cat, name, len, model, NULL, 0, page_log2, id);
+    return create_store_impl(cat, name, len, model, NULL, 0, page_log2, 0, id);
 }
 
 cdb_status cdb_catalog_get_store(cdb_catalog *cat, uint64_t id, cdb_store_info *info)

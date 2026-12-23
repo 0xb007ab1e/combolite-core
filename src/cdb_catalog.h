@@ -157,6 +157,11 @@ cdb_status cdb_catalog_create_store(cdb_catalog *cat, const char *name, size_t l
 cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_t len,
                                        uint32_t model, const void *vector, size_t vector_len,
                                        uint64_t *id);
+/* As create_store, but the store records domain_id (spec 1.4/4.4, M27 CR5): every
+ * page it writes is encrypted at rest under that enclave domain's key. The caller
+ * validates domain_id is a live, open enclave before calling. */
+cdb_status cdb_catalog_create_store_domained(cdb_catalog *cat, const char *name, size_t len,
+                                             uint32_t model, uint64_t domain_id, uint64_t *id);
 /* As create_store, but the store declares a PAGE SIZE (ADR-0008 C3): page_log2 is
  * recorded in the store's cdb_store_info.page_log2, and when it differs from the
  * file default the matching page-size zone is created (share-zone-by-size, at most

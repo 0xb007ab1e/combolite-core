@@ -453,8 +453,22 @@ static cdb_status fts_create_in(cdb_db *db, struct cdb_doc_pool *pool)
                               CDB_INDEX_FLAG_UNIQUE | CDB_INDEX_FLAG_PREFIX, &db->cfg.catalog_work))
         != CDB_OK)
         return s;
-    return cdb_index_create(&pool->fts_lengths, &db->pager, pool->slot.store_id,
-                            CDB_INDEX_FLAG_UNIQUE, &db->cfg.catalog_work);
+    if ((s = cdb_index_create(&pool->fts_lengths, &db->pager, pool->slot.store_id,
+                              CDB_INDEX_FLAG_UNIQUE, &db->cfg.catalog_work))
+        != CDB_OK)
+        return s;
+    /* CR5: the full-text index node pages hold document terms -- encrypt them at
+     * rest when the pool lives in an enclave (spec 4.4). Bind each index to the
+     * store's domain; public pools (domain 0) are unbound. */
+    {
+        uint64_t dom = cdb_db_store_domain(db, pool->slot.store_id);
+        if (dom != 0) {
+            cdb_index_set_domain(&pool->fts_terms, db, dom);
+            cdb_index_set_domain(&pool->fts_postings, db, dom);
+            cdb_index_set_domain(&pool->fts_lengths, db, dom);
+        }
+    }
+    return CDB_OK;
 }
 
 /* Brings the index from a document's old state to its new one (either may

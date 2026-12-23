@@ -209,6 +209,7 @@ static cdb_status pool_get(cdb_db *db, uint64_t store, struct cdb_doc_pool **out
     free_slot->page_log2 =
         info.page_log2 ? info.page_log2 : (uint32_t)db->pager.hs.record.default_page_log2;
     free_slot->schema_version = info.schema_version;
+    free_slot->domain_id = info.domain_id; /* CR5: 0 = public */
     /* A table is a pool too (spec 9.7); its settings say how many
      * revisions each row keeps. */
     if (info.model == CDB_MODEL_RELATIONAL) {
@@ -248,6 +249,20 @@ static cdb_status pool_get(cdb_db *db, uint64_t store, struct cdb_doc_pool **out
             return s;
         free_slot->fts_on = 1;
     }
+    /* CR5: an enclave-resident pool encrypts its index node pages too (spec 4.4).
+     * Bind every open index of the pool to the store's domain so each node write
+     * stamps it; a public pool (domain 0) leaves the indexes unbound. */
+    if (info.domain_id != 0) {
+        if (free_slot->have_indexes) {
+            cdb_index_set_domain(&free_slot->head, db, info.domain_id);
+            cdb_index_set_domain(&free_slot->revs, db, info.domain_id);
+        }
+        if (free_slot->fts_on) {
+            cdb_index_set_domain(&free_slot->fts_terms, db, info.domain_id);
+            cdb_index_set_domain(&free_slot->fts_postings, db, info.domain_id);
+            cdb_index_set_domain(&free_slot->fts_lengths, db, info.domain_id);
+        }
+    }
     free_slot->slot.in_use = 1;
     cdb_slots_touch(db, &db->pool_slots, free_slot);
     *out = free_slot;
@@ -281,6 +296,16 @@ static cdb_status pool_indexes(cdb_db *db, struct cdb_doc_pool *p)
                               CDB_INDEX_FLAG_UNIQUE | CDB_INDEX_FLAG_PREFIX, &db->cfg.catalog_work))
         != CDB_OK)
         return s;
+    /* CR5: bind the head/rev indexes to the store's enclave domain (if any) so
+     * their node pages are encrypted at rest. The empty roots just written carry
+     * no keys; the first insert rewrites them under the domain. */
+    {
+        uint64_t dom = cdb_db_store_domain(db, p->slot.store_id);
+        if (dom != 0) {
+            cdb_index_set_domain(&p->head, db, dom);
+            cdb_index_set_domain(&p->revs, db, dom);
+        }
+    }
     p->have_indexes = 1;
     p->dirty = 1;
     return CDB_OK;
@@ -737,8 +762,12 @@ static cdb_status write_revision(cdb_db *db, struct cdb_doc_pool *pool, const en
         len += sig;
     }
     /* A small revision becomes a nibblet (spec 16.1), found by its owner
-     * key (entry, revision). */
-    if (!first && cdb_nib_fits(db, len)) {
+     * key (entry, revision). CR5: the nibblet store is a single shared,
+     * domain-0 (plaintext) structure, so a document in an enclave MUST NOT
+     * pack its revision there -- that would leak the body at rest and cross
+     * the enclave's crash-recovery boundary. An enclave revision always takes
+     * the domain-stamped data page below instead. */
+    if (!first && cdb_nib_fits(db, len) && pool->domain_id == 0u) {
         uint8_t k[16];
         return cdb_nib_put(db, pool->slot.store_id, CDB_NIB_KIND_REVISION, k,
                            k_rev(k, e->entry, e->rev), pl, len, lid);
@@ -756,7 +785,11 @@ static cdb_status write_revision(cdb_db *db, struct cdb_doc_pool *pool, const en
         memset(&t, 0, sizeof t);
         t.type = CDB_PAGE_TYPE_DOCUMENT;
         t.store_id = pool->slot.store_id;
-        s = cdb_pager_write(&db->pager, *lid, &t, pl, len);
+        /* CR5: encrypt the revision page at rest when the pool lives in an enclave
+         * (public store leaves the header untouched). Stamped here, at the caller,
+         * where the catalog lookup is safe -- never inside the pager's seal. */
+        if ((s = cdb_db_domain_stamp(db, pool->slot.store_id, &t)) == CDB_OK)
+            s = cdb_pager_write(&db->pager, *lid, &t, pl, len);
     }
     (void)cdb_pager_alloc_target(&db->pager, 0); /* restore the default-size zone */
     return s;

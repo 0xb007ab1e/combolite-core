@@ -338,6 +338,35 @@ static const uint8_t *domain_page_key(cdb_db *db, uint64_t domain, uint32_t *ver
     return db->enclaves[i].page_key;
 }
 
+/* CR5 (spec 1.4/4.4): stamp a page header with the store's encryption domain and
+ * the domain's current key version, so cdb_pager_write encrypts the page at rest
+ * (the pager's encrypt-on-write hook is gated on h->domain_id). A public store
+ * (domain 0) leaves the header unchanged. A store whose domain is an enclave that
+ * is not open fails closed (CDB_E_SECURITY) -- never writing enclave content in
+ * the clear. Called from every page-write site of a store that may live in an
+ * enclave (document pool data pages, its nibblets and its indexes). */
+/* CR5: the store's encryption domain (0 = public). Exposed so a store's index
+ * modules (document pool head/rev + full-text) can bind their nodes to the
+ * domain for at-rest encryption. Resolved from the catalog record / enclave slot;
+ * call it at the model layer, never inside a pager operation. */
+uint64_t cdb_db_store_domain(cdb_db *db, uint64_t store_id)
+{
+    return store_domain(db, store_id);
+}
+
+cdb_status cdb_db_domain_stamp(cdb_db *db, uint64_t store_id, cdb_page_header *h)
+{
+    uint64_t domain = store_domain(db, store_id);
+    if (domain != 0) {
+        uint32_t version = 0;
+        if (domain_page_key(db, domain, &version) == NULL)
+            return CDB_E_SECURITY;
+        h->domain_id = domain;
+        h->key_version = version;
+    }
+    return CDB_OK;
+}
+
 /* The page subkey of an open domain under salt (spec 12.2, 14.2.8): this
  * session's is kept, any other is derived from the domain key.
  * CDB_E_SECURITY when the domain is not open. */
@@ -3821,6 +3850,39 @@ cdb_status cdb_db_create_store_paged(cdb_db *db, const char *name, size_t len, u
     cdb_status r;
     cdb_db_lock(db);
     r = db_create_store_paged_in(db, name, len, model, page_log2, id);
+    cdb_db_unlock(db);
+    return r;
+}
+
+static cdb_status db_create_store_in_enclave_in(cdb_db *db, const char *name, size_t len,
+                                                uint32_t model, uint64_t enclave_id, uint64_t *id)
+{
+    cdb_status s;
+    /* CR5 scope guard (fail-closed): only the document model is wired for enclave
+     * membership this slice -- its data pages, nibblets and indexes all stamp the
+     * domain. Any other model is refused rather than created with pages that would
+     * be written in the clear. */
+    if (model != CDB_MODEL_DOCUMENT)
+        return CDB_E_UNSUPPORTED;
+    if (enclave_id == 0)
+        return CDB_E_INVALID_ARG;
+    /* The enclave must be open/attached so its page key is in the slot; otherwise
+     * the store's pages could not be encrypted. Fail closed rather than create a
+     * store whose domain key is absent. */
+    if (enclave_index(db, enclave_id) < 0)
+        return CDB_E_SECURITY;
+    if ((s = catalog_ready(db)) != CDB_OK)
+        return s;
+    return finish_archive_op(
+        db, cdb_catalog_create_store_domained(&db->catalog, name, len, model, enclave_id, id));
+}
+
+cdb_status cdb_db_create_store_in_enclave(cdb_db *db, const char *name, size_t len, uint32_t model,
+                                          uint64_t enclave_id, uint64_t *id)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_create_store_in_enclave_in(db, name, len, model, enclave_id, id);
     cdb_db_unlock(db);
     return r;
 }

@@ -50,6 +50,8 @@ typedef struct cdb_index_work {
     size_t entries_cap;
 } cdb_index_work;
 
+struct cdb_db; /* for the CR5 enclave-domain back-pointer below */
+
 /* An open index: a small handle. The tree itself lives in pager pages. */
 typedef struct cdb_index {
     cdb_pager *pager;  /* borrowed; must outlive the index */
@@ -59,6 +61,12 @@ typedef struct cdb_index {
     cdb_index_work w;
     size_t max_key;   /* longest key accepted */
     size_t max_value; /* longest value kept inline */
+    /* CR5 (spec 4.4): when this index belongs to a store that lives in an enclave,
+     * domain_id is that enclave domain and db resolves its current key version;
+     * every node page is then encrypted at rest. 0 / NULL for a public index
+     * (unchanged). Set via cdb_index_set_domain after create/open. */
+    uint64_t domain_id;
+    const struct cdb_db *db;
 } cdb_index;
 
 /* Internal test hook (#17 regression): forwards to the static common_prefix
@@ -84,6 +92,13 @@ cdb_status cdb_index_create(cdb_index *ix, cdb_pager *p, uint64_t store_id, unsi
 /* Opens an index whose root is the given logical page. CDB_E_CORRUPT if
  * that page is not an index node. */
 cdb_status cdb_index_open(cdb_index *ix, cdb_pager *p, uint64_t root, const cdb_index_work *w);
+
+/* CR5: bind this index to an enclave domain so its node pages are encrypted at
+ * rest (spec 4.4). domain_id is the enclave domain of the owning store; db
+ * resolves the domain's current key version at write time. Call after create or
+ * open, for an index whose store lives in an enclave; a public index never calls
+ * it (domain stays 0). domain_id 0 clears the binding. */
+void cdb_index_set_domain(cdb_index *ix, const struct cdb_db *db, uint64_t domain_id);
 
 /* Inserts key with value val, or replaces the value if the key exists.
  * Both buffers are copied. CDB_E_INVALID_ARG for a key longer than
