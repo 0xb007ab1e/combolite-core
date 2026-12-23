@@ -98,6 +98,7 @@ cdb_status cdb_blob_write_chunk(cdb_blob_writer *w, const void *data, size_t len
             t.type = CDB_PAGE_TYPE_OVERFLOW;
             t.flags = CDB_PAGE_FLAG_OVERFLOW;
             t.store_id = w->store_id;
+            t.key_version = w->key_version; /* S3: the page records its enclave key version */
 
             s = cdb_pager_write(w->pager, w->curr_page, &t, w->scratch,
                                 (uint32_t)(w->pager->addr_width + w->curr_page_fill));
@@ -146,6 +147,7 @@ cdb_status cdb_blob_write_end(cdb_blob_writer *w, cdb_blob_ref *out_ref)
         t.type = CDB_PAGE_TYPE_OVERFLOW;
         t.flags = CDB_PAGE_FLAG_OVERFLOW;
         t.store_id = w->store_id;
+        t.key_version = w->key_version; /* S3: the page records its enclave key version */
 
         s = cdb_pager_write(w->pager, w->curr_page, &t, w->scratch,
                             (uint32_t)(w->pager->addr_width + w->curr_page_fill));

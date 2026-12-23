@@ -5498,6 +5498,34 @@ static const uint8_t *get_enclave_hash_key(cdb_db *db, uint64_t store_id)
     return i < 0 ? NULL : db->enclaves[i].hash_key;
 }
 
+/* S3 (multi-version keyed content hash): the content-hash subkey of the key
+ * version that hashed a blob in this enclave store. A blob's HMAC (12.4) was keyed
+ * by the enclave content-hash subkey current when it was written; after a key
+ * rotation that is no longer the current subkey, so verifying under the current one
+ * would fail. Every page of the blob records its key version (S1), so the caller
+ * recovers it from the first page and derives the matching subkey here: the live
+ * slot's cached subkey for the current version, else derived from that version's
+ * retained raw key (12.4 "a lookup computes ... under every version still in use",
+ * resolved directly since the page names the version). A public store has no keyed
+ * hash; a version the enclave no longer holds fails closed (CDB_E_SECURITY). */
+static cdb_status enclave_hash_key_for_version(cdb_db *db, uint64_t store_id, uint32_t version,
+                                               uint8_t out[32])
+{
+    int i = enclave_index(db, store_domain(db, store_id));
+    unsigned v;
+    if (i < 0)
+        return CDB_E_SECURITY;
+    if (version == db->enclaves[i].key_version) {
+        memcpy(out, db->enclaves[i].hash_key, 32);
+        return CDB_OK;
+    }
+    for (v = 0; v < db->enclaves[i].kver_count; v++)
+        if (db->enclaves[i].kver[v].version == version)
+            return cdb_crypto_derive_subkey(db->enclaves[i].kver[v].enclave_key,
+                                            CDB_SUBKEY_CONTENT_HASH, NULL, out);
+    return CDB_E_SECURITY; /* the blob names a version this enclave does not hold */
+}
+
 static cdb_status db_blob_write_begin_in(cdb_db *db, uint64_t store_id, uint8_t *scratch,
                                          cdb_blob_writer *w);
 
@@ -5517,10 +5545,20 @@ static cdb_status db_blob_write_begin_in(cdb_db *db, uint64_t store_id, uint8_t 
                                          cdb_blob_writer *w)
 {
     const uint8_t *hkey;
+    int ei;
+    cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
     hkey = get_enclave_hash_key(db, store_id);
-    return cdb_blob_write_begin(&db->pager, store_id, scratch, hkey, w);
+    s = cdb_blob_write_begin(&db->pager, store_id, scratch, hkey, w);
+    /* S3: stamp the blob's pages with the enclave's current key version, so a read
+     * after a later rotation can recover the content-hash subkey that keyed its
+     * HMAC. Public store (no enclave) stays version 0. */
+    if (s == CDB_OK) {
+        ei = enclave_index(db, store_domain(db, store_id));
+        w->key_version = ei < 0 ? 0u : db->enclaves[ei].key_version;
+    }
+    return s;
 }
 
 /* The stream calls take the lock of the database the stream began in. */
@@ -5576,10 +5614,32 @@ static cdb_status db_blob_read_begin_in(cdb_db *db, uint64_t store_id, const cdb
                                         uint8_t *page_buf, int verify_hash, cdb_blob_reader *r)
 {
     const uint8_t *hkey;
+    uint8_t vhash[32];
+    cdb_status s;
     if (db == NULL)
         return CDB_E_INVALID_ARG;
     hkey = get_enclave_hash_key(db, store_id);
-    return cdb_blob_read_begin(&db->pager, store_id, ref, page_buf, verify_hash, hkey, r);
+    /* S3: a blob's content HMAC is keyed by the enclave content-hash subkey of the
+     * version that wrote it. The first page records that version (S1); recover it
+     * and derive the matching subkey so a blob written before a key rotation still
+     * verifies. Empty blob (no page) or public store: nothing to version. The header
+     * is authenticated-not-encrypted, so the peek needs no key. */
+    if (hkey != NULL && verify_hash != CDB_BLOB_NO_VERIFY && ref->first_page != 0) {
+        cdb_page_header h;
+        int committed;
+        s = cdb_pager_peek(&db->pager, ref->first_page, page_buf, &h, &committed);
+        if (s == CDB_OK) {
+            s = enclave_hash_key_for_version(db, store_id, h.key_version, vhash);
+            if (s != CDB_OK)
+                return s; /* version the enclave no longer holds -> fail closed */
+            hkey = vhash;
+        } else if (s != CDB_E_NOT_FOUND) {
+            return s;
+        }
+    }
+    s = cdb_blob_read_begin(&db->pager, store_id, ref, page_buf, verify_hash, hkey, r);
+    cdb_crypto_wipe(vhash, sizeof vhash); /* the reader copied it into its HMAC state */
+    return s;
 }
 
 cdb_status cdb_db_blob_read_chunk(cdb_blob_reader *r, void *dest, size_t cap, size_t *out_len)
