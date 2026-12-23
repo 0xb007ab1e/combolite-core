@@ -905,6 +905,17 @@ cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotat
  * in-memory slot for it is wiped. Updates only the public record, so no master
  * key is needed. CDB_E_NOT_FOUND if the ID is not an enclave or already dropped. */
 cdb_status cdb_db_drop_enclave(cdb_db *db, uint64_t enclave_id);
+/* Compacts an open enclave (S3b, spec 12.4): re-encrypts every page still written
+ * under a non-current key version to the current one, then retires every non-current
+ * version from the directory record and the in-memory slot, freeing room in the
+ * bounded version table. `page_buf` is caller-owned scratch of at least the
+ * database's page size (as for the blob API). The enclave must be open. Idempotent
+ * and crash-safe (all pages move off a version before it is retired); a key rotation
+ * at the version cap runs this automatically when an allocator is available.
+ * CDB_E_NOT_FOUND if the enclave is not open; CDB_E_BUFFER_TOO_SMALL if page_buf is
+ * too small; CDB_OK with nothing to do when only the current version is held. */
+cdb_status cdb_db_compact_enclave(cdb_db *db, uint64_t enclave_id, uint8_t *page_buf,
+                                  size_t page_buf_len);
 /* Opens an existing enclave from its directory record (spec 14.3.4, 14.3.5): the
  * record is the source of truth, so the caller supplies only the ID. The record's
  * current-version key reference is resolved (never a caller-supplied one), the

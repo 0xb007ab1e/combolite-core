@@ -1048,6 +1048,64 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
     return finish(cat, cat->pager->catroot.next_object_id);
 }
 
+/* Retire a non-current key version (S3b compaction): remove the field-17 entry
+ * whose version == version from the directory record in one commit, so the
+ * version table shrinks and the version is never handed back to decode/open.
+ * The caller re-encrypts every page that still uses the version to the current
+ * one FIRST (so no live page is left undecryptable); this call only prunes the
+ * record. Never retires the current version (CDB_E_INVALID_ARG) and always keeps
+ * at least one entry. CDB_E_NOT_FOUND if the ID is not an enclave or the version
+ * is already gone. */
+cdb_status cdb_catalog_retire_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t version)
+{
+    cdb_enclave_info info;
+    const uint8_t *p;
+    uint8_t ref[REF_SIZE];
+    size_t len, vlen;
+    unsigned vi;
+    int found;
+    key k;
+    cdb_status s;
+
+    if ((s = k_object(&k, id)) != CDB_OK)
+        return s;
+    if ((s = get_either(cat, &k, ref, REF_SIZE, &vlen, &found)) != CDB_OK)
+        return s;
+    if (!found)
+        return CDB_E_NOT_FOUND;
+    if (vlen != REF_SIZE)
+        return CDB_E_CORRUPT;
+    if ((s = read_record(cat, ref, &p, &len)) != CDB_OK)
+        return s;
+    if ((s = decode_enclave(cat, p, len, &info)) != CDB_OK)
+        return s;
+    if (info.id != id)
+        return CDB_E_CORRUPT;
+    if (version == info.cur_version)
+        return CDB_E_INVALID_ARG; /* the current version is never retired */
+    for (vi = 0; vi < info.version_count; vi++)
+        if (info.versions[vi].version == version)
+            break;
+    if (vi == info.version_count)
+        return CDB_E_NOT_FOUND; /* already retired, or never existed */
+    if (info.version_count <= 1)
+        return CDB_E_INVALID_ARG; /* at least the current version must remain */
+
+    /* Drop the entry (the remaining versions keep increasing order after the
+     * shift) and re-emit. encode may still fail closed with OVERFLOW if the record
+     * cannot fit a catalog page; the record only shrinks here, so that is not
+     * expected and nothing is written in that case. */
+    memmove(&info.versions[vi], &info.versions[vi + 1],
+            (info.version_count - vi - 1u) * sizeof info.versions[0]);
+    info.version_count--;
+
+    if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
+        return s;
+    if ((s = write_record(cat, ref, 0, cat->page, len)) != CDB_OK)
+        return s;
+    return finish(cat, cat->pager->catroot.next_object_id);
+}
+
 /* Drop an enclave: set CDB_ENCLAVE_DROPPED on its directory record in one
  * commit. The record and its ID stay (IDs are never reused); its data/root
  * pages are NOT reclaimed here (deferred, same block as S3b compaction). A
