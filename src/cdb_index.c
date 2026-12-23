@@ -19,6 +19,7 @@
  * read from the pager; separators hold the first keys of split pieces. */
 #include <string.h>
 
+#include "cdb_db.h" /* CR5: cdb_db_domain_stamp for enclave index-node encryption */
 #include "cdb_endian.h"
 #include "cdb_index.h"
 #include "cdb_key.h"
@@ -44,6 +45,23 @@ void cdb_index_perf_reset(void)
     memset(&g_index_pc, 0, sizeof g_index_pc);
 }
 #endif
+
+/* CR5 (spec 4.4): stamp a node page header with the index's enclave domain, so
+ * cdb_pager_write encrypts the node at rest. No-op for a public index (domain 0).
+ * The domain is an open enclave, so cdb_db_domain_stamp resolves it in memory;
+ * this runs at the index layer (outside any pager operation), so it is safe. */
+static cdb_status node_stamp_domain(const cdb_index *ix, cdb_page_header *t)
+{
+    if (ix->domain_id == 0)
+        return CDB_OK;
+    return cdb_db_domain_stamp((cdb_db *)ix->db, ix->domain_id, t);
+}
+
+void cdb_index_set_domain(cdb_index *ix, const struct cdb_db *db, uint64_t domain_id)
+{
+    ix->db = db;
+    ix->domain_id = domain_id;
+}
 
 /* Node payload (spec 14.8.2): level, flags, key count, prefix length, offset
  * of the entry heap; then the shared prefix, the slot directory (2-byte entry
@@ -536,6 +554,11 @@ static cdb_status write_piece(cdb_index *ix, uint64_t lid, unsigned level, size_
     memset(&t, 0, sizeof t);
     t.type = CDB_PAGE_TYPE_INDEX_NODE;
     t.store_id = ix->store_id;
+    {
+        cdb_status ds = node_stamp_domain(ix, &t); /* CR5: encrypt in an enclave */
+        if (ds != CDB_OK)
+            return ds;
+    }
     return cdb_pager_write(ix->pager, lid, &t, pl, cap);
 }
 
@@ -634,6 +657,8 @@ static cdb_status split_root(cdb_index *ix, unsigned level, const split_out *out
         memset(&t, 0, sizeof t);
         t.type = CDB_PAGE_TYPE_INDEX_NODE;
         t.store_id = ix->store_id;
+        if ((s = node_stamp_domain(ix, &t)) != CDB_OK) /* CR5: encrypt in an enclave */
+            return s;
         memcpy(w_image(ix), v.pl, v.cap);
         if ((s = cdb_pager_write(ix->pager, first, &t, w_image(ix), v.cap)) != CDB_OK)
             return s;

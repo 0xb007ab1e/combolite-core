@@ -131,8 +131,18 @@ static cdb_status read_page(cdb_db *db, uint64_t page, unsigned i)
 static cdb_status write_page(cdb_db *db, uint64_t page, unsigned i)
 {
     cdb_page_header t;
+    uint8_t *p = payload(db, i);
+    uint64_t domain = cdb_load_u64(p + P_DOMAIN, db->pager.order);
+    cdb_status s;
     memset(&t, 0, sizeof t);
     t.type = CDB_PAGE_TYPE_NIBBLET;
+    /* CR5: a nibblet page holds the records of exactly one domain (its P_DOMAIN
+     * field, which also buckets the free-space index). When that domain is an
+     * enclave, encrypt the page at rest under it; domain 0 leaves the header
+     * untouched. The domain is itself the enclave id, so a store-id stamp
+     * resolves it (an enclave is its own domain). */
+    if ((s = cdb_db_domain_stamp(db, domain, &t)) != CDB_OK)
+        return s;
     return cdb_pager_write(&db->pager, page, &t, payload(db, i), cap_of(db));
 }
 

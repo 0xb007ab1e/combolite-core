@@ -1,0 +1,375 @@
+/* M27 CR5a: a document pool created inside an enclave encrypts its pages at rest
+ * and recovers all-or-nothing across a crash. ADR-0025.
+ *
+ * Properties under test:
+ *  - Encryption (test_enclave_document_encrypted_at_rest): every page a document
+ *    pool writes -- revision (data) pages and index nodes -- is encrypted under
+ *    the enclave's domain key (spec 1.4/4.4). Observable, key-absence form: after
+ *    a reopen that does NOT open the enclave the document cannot be read (fails
+ *    closed); once the enclave is open it decrypts and matches. Without the CR5
+ *    domain stamping the pages would be plaintext and the read would succeed with
+ *    no key -- a red->green proof of the encryption.
+ *  - Crash recovery (test_enclave_document_crash_sweep): a document insert crashed
+ *    at every mutating op in every fault mode, recovered with the enclave closed
+ *    then opened, is whole or absent, never partial. Red before the fix that keeps
+ *    enclave revisions off the shared plaintext nibblet store (ADR-0025).
+ *  - Public control (test_public_document_crash_sweep): the same insert sweep
+ *    against a plaintext store, isolating the defect to the enclave path. */
+#define _POSIX_C_SOURCE 200809L
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "unity.h"
+#include "combolite/cdb_value.h"
+#include "cdb_db.h"
+#include "cdb_doc.h"
+#include "cdb_faultdev.h"
+#include "cdb_faultenv.h"
+
+#define FCAP (768u * 1024u)
+#define PAGE_LOG2 10u
+#define PAGE (1u << PAGE_LOG2)
+#define NODES 16u
+
+static uint8_t env_arena[CDB_FAULTENV_MAX_FILES * 3u * FCAP];
+static cdb_fault_record env_records[CDB_FAULTENV_MAX_FILES * 4096u];
+static cdb_faultenv fe;
+static cdb_env env;
+
+static uint8_t arena[NODES * 2u * PAGE + 2u * PAGE];
+static cdb_pager_node nodes[NODES];
+static cdb_free_extent free_list[4096];
+static uint8_t record_buf[2u * PAGE];
+static uint8_t cat_work[24u * 1024u];
+static cdb_index_entry cat_entries[512];
+static uint8_t cat_page[PAGE];
+static uint8_t doc_buffers[8u * PAGE];
+static uint8_t doc_stage[4096];
+static cdb_db_config cfg;
+static cdb_db db;
+
+static uint8_t out[PAGE];
+static char summary_out[PAGE];
+
+static void init_env(void)
+{
+    cdb_faultenv_config c;
+    c.arena = env_arena;
+    c.file_capacity = FCAP;
+    c.records = env_records;
+    c.records_per_file = 4096;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_faultenv_init(&fe, &c, &env));
+}
+
+void setUp(void)
+{
+    init_env();
+    memset(&cfg, 0, sizeof cfg);
+    cfg.pager.arena = arena;
+    cfg.pager.arena_size = sizeof arena;
+    cfg.pager.nodes = nodes;
+    cfg.pager.node_cap = NODES;
+    cfg.pager.free_list = free_list;
+    cfg.pager.free_cap = sizeof free_list / sizeof free_list[0];
+    cfg.record_buf = record_buf;
+    cfg.record_buf_size = sizeof record_buf;
+    cfg.catalog_work.bytes = cat_work;
+    cfg.catalog_work.bytes_size = sizeof cat_work;
+    cfg.catalog_work.entries = cat_entries;
+    cfg.catalog_work.entries_cap = 512;
+    cfg.catalog_page = cat_page;
+    cfg.doc_buffers = doc_buffers;
+    cfg.doc_stage = doc_stage;
+    cfg.doc_stage_size = sizeof doc_stage;
+    cfg.durability = CDB_DURABILITY_FULL;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+
+    setenv("CDB_TEST_MK",
+           "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", 1);
+    setenv("CDB_TEST_ENC",
+           "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff", 1);
+}
+
+void tearDown(void) {}
+
+static cdb_header settings(void)
+{
+    cdb_header h;
+    memset(&h, 0, sizeof h);
+    h.order = CDB_ORDER_LITTLE;
+    h.layout_flags = CDB_LAYOUT_ADDR64;
+    h.default_page_log2 = (uint8_t)PAGE_LOG2;
+    memset(h.db_id, 0x5D, sizeof h.db_id);
+    return h;
+}
+
+/* Scope guard (fail-closed): only the document model may join an enclave this
+ * slice, and the enclave must be open. */
+static void test_enclave_store_scope_guard(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u, sid = 0u;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encguard", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+
+    /* A non-document model is refused rather than created partly in the clear. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_E_UNSUPPORTED,
+        cdb_db_create_store_in_enclave(&db, "tbl", 3, CDB_MODEL_RELATIONAL, enc, &sid));
+
+    /* An enclave that is not open (here, an unknown id) is refused: its key is
+     * needed to encrypt the store's pages. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_E_SECURITY,
+        cdb_db_create_store_in_enclave(&db, "doc", 3, CDB_MODEL_DOCUMENT, 0x424242u, &sid));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* Red->green: a document in an enclave pool is encrypted at rest. */
+static void test_enclave_document_encrypted_at_rest(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u, store = 0u, entry = 0u;
+    const char *summary = "secret-summary";
+    const char *marker = "ENCLAVE_DOC_sensitive_0xDEADBEEF";
+    uint8_t body[256];
+    size_t body_len, blen = 0u, slen = 0u;
+    cdb_value_writer w;
+    cdb_status rs;
+
+    /* The body must be a canonical cdb_value object (spec 14.9.3). */
+    cdb_value_writer_init(&w, body, sizeof body, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, 1);
+    cdb_value_write_string(&w, marker, strlen(marker));
+    cdb_value_end_object(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, w.error);
+    body_len = cdb_value_writer_len(&w);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdoc", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK,
+        cdb_db_create_store_in_enclave(&db, "secrets", 7, CDB_MODEL_DOCUMENT, enc, &store));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_doc_insert(&db, store, summary, strlen(summary), body, body_len, &entry));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Reopen WITHOUT opening the enclave: the pool's data and index pages are
+     * encrypted, so the read fails closed (no key in the slot). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdoc", &cfg, &h));
+    rs = cdb_doc_get(&db, store, entry, 0u, out, sizeof out, &blen, summary_out,
+                     sizeof summary_out, &slen, NULL);
+    TEST_ASSERT_TRUE_MESSAGE(rs == CDB_E_SECURITY || rs == CDB_E_CORRUPT,
+                             "enclave document read without the key must fail closed");
+
+    /* Open the enclave: the document decrypts and matches byte-for-byte. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_doc_get(&db, store, entry, 0u, out, sizeof out, &blen, summary_out,
+                                      sizeof summary_out, &slen, NULL));
+    TEST_ASSERT_EQUAL_UINT64((uint64_t)body_len, (uint64_t)blen);
+    TEST_ASSERT_EQUAL_MEMORY(body, out, blen);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* ------------------------------------------------------------ crash sweep */
+
+/* CR5a crash sweep: inserting a document into an enclave pool is a new
+ * encrypted write sequence (revision/nibblet/index pages under the enclave
+ * domain, journalled in one transaction). A crash at any point of the insert,
+ * recovered WITHOUT the enclave open, must be all-or-nothing: the enclave's
+ * transaction is deferred (spec 5.9.5, it cannot be decrypted), and once the
+ * enclave is opened the document is either fully present and byte-correct or
+ * absent -- never a partial or corrupt page. The REORDER mode is the one that
+ * would expose a missing durability barrier in the stamped write path. */
+static uint64_t cs_enc, cs_store;
+static uint8_t cs_body[256];
+static size_t cs_body_len;
+
+static void cs_build_body(void)
+{
+    cdb_value_writer w;
+    const char *marker = "CRASH_SWEEP_enclave_doc_0xC0FFEE";
+    cdb_value_writer_init(&w, cs_body, sizeof cs_body, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, 1);
+    cdb_value_write_string(&w, marker, strlen(marker));
+    cdb_value_end_object(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, w.error);
+    cs_body_len = cdb_value_writer_len(&w);
+}
+
+/* Baseline: a file whose enclave and (empty) enclave document store already
+ * exist and are durable. The insert is what the sweep crashes. */
+static void enc_doc_setup(void)
+{
+    cdb_header hh = settings();
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdoccrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &cs_enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_store_in_enclave(&db, "secrets", 7, CDB_MODEL_DOCUMENT, cs_enc,
+                                               &cs_store));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status enc_doc_work(void)
+{
+    uint64_t entry = 0u;
+    cdb_status s;
+    if ((s = cdb_db_open(&db, &env, "encdoccrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_open_enclave(&db, cs_enc)) != CDB_OK
+        || (s = cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT)) != CDB_OK)
+        return s; /* db is left for the reboot */
+    if ((s = cdb_doc_insert(&db, cs_store, "sum", 3, cs_body, cs_body_len, &entry)) != CDB_OK
+        || (s = cdb_tx_commit(&db)) != CDB_OK)
+        return s;
+    return cdb_db_close(&db);
+}
+
+/* Recovery must run with the enclave CLOSED (the deferral path), then opening
+ * the enclave either produces the whole document or none of it. */
+static void enc_doc_check(void)
+{
+    uint8_t body[256];
+    char sum[64];
+    size_t blen = 0u, slen = 0u;
+    cdb_status s;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdoccrash", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, cs_enc));
+    s = cdb_doc_get(&db, cs_store, 1u, 0u, body, sizeof body, &blen, sum, sizeof sum, &slen, NULL);
+    TEST_ASSERT_TRUE_MESSAGE(s == CDB_OK || s == CDB_E_NOT_FOUND,
+                             "recovered enclave document must be whole or absent");
+    if (s == CDB_OK) {
+        TEST_ASSERT_EQUAL_UINT64((uint64_t)cs_body_len, (uint64_t)blen);
+        TEST_ASSERT_EQUAL_MEMORY(cs_body, body, blen);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_document_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    cs_build_body();
+    enc_doc_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, enc_doc_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave doc insert crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    enc_doc_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                enc_doc_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                (void)enc_doc_work();
+                cdb_faultenv_reboot(&fe);
+                enc_doc_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
+/* Classification probe: the SAME insert crash sweep against a PUBLIC document
+ * store (plaintext pages, no enclave). If this also fails, the defect is in the
+ * doc-insert recovery path generally, not CR5's enclave stamping. */
+static uint64_t pub_store;
+
+static void pub_doc_setup(void)
+{
+    cdb_header hh = settings();
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "pubdoccrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_create_store(&db, "plain", 5, CDB_MODEL_DOCUMENT, &pub_store));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status pub_doc_work(void)
+{
+    uint64_t entry = 0u;
+    cdb_status s;
+    if ((s = cdb_db_open(&db, &env, "pubdoccrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT)) != CDB_OK)
+        return s;
+    if ((s = cdb_doc_insert(&db, pub_store, "sum", 3, cs_body, cs_body_len, &entry)) != CDB_OK
+        || (s = cdb_tx_commit(&db)) != CDB_OK)
+        return s;
+    return cdb_db_close(&db);
+}
+
+static void pub_doc_check(void)
+{
+    uint8_t body[256];
+    char sum[64];
+    size_t blen = 0u, slen = 0u;
+    cdb_status s;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "pubdoccrash", &cfg, NULL));
+    s = cdb_doc_get(&db, pub_store, 1u, 0u, body, sizeof body, &blen, sum, sizeof sum, &slen, NULL);
+    TEST_ASSERT_TRUE_MESSAGE(s == CDB_OK || s == CDB_E_NOT_FOUND,
+                             "recovered public document must be whole or absent");
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_public_document_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    int m;
+
+    cs_build_body();
+    pub_doc_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, pub_doc_work());
+    total = fe.clock.ops - base;
+    cdb_faultenv_reboot(&fe);
+    pub_doc_check();
+    for (op = 1; op <= total; op++)
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                pub_doc_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                (void)pub_doc_work();
+                cdb_faultenv_reboot(&fe);
+                pub_doc_check();
+            }
+        }
+}
+
+int main(void)
+{
+    UNITY_BEGIN();
+    RUN_TEST(test_enclave_store_scope_guard);
+    RUN_TEST(test_enclave_document_encrypted_at_rest);
+    RUN_TEST(test_public_document_crash_sweep);
+    RUN_TEST(test_enclave_document_crash_sweep);
+    return UNITY_END();
+}

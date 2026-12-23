@@ -339,6 +339,8 @@ struct cdb_doc_pool {
     cdb_index fts_lengths;  /* entry -> words indexed; 0 -> pool totals */
     int is_table;  /* a relational table (cdb_table.h): only the table layer may write it */
     uint32_t keep; /* tables without history: revisions kept per row (spec 9.11); 0 = all */
+    uint64_t domain_id; /* CR5: the store's enclave domain (0 = public); cached from the catalog
+                           record at open so the write path need not re-resolve it per revision */
 };
 
 /* An open vector collection (cdb_vec.h). */
@@ -821,6 +823,25 @@ cdb_status cdb_db_create_store(cdb_db *db, const char *name, size_t len, uint32_
  * models record the size but keep default-zone allocation for now. */
 cdb_status cdb_db_create_store_paged(cdb_db *db, const char *name, size_t len, uint32_t model,
                                      uint32_t page_log2, uint64_t *id);
+/* As cdb_db_create_store, but the store lives inside the enclave `enclave_id`
+ * (spec 1.4/4.4, M27 CR5): every page it writes -- data pages, nibblets and
+ * indexes -- is encrypted at rest under that enclave domain's key, and the store
+ * record pins its domain so reads after reopen decrypt automatically.
+ * FAIL-CLOSED: the enclave must already be open/attached in this session
+ * (CDB_E_SECURITY otherwise -- its key is needed to encrypt the store's pages);
+ * and, this slice, only the DOCUMENT model is wired for enclave membership --
+ * any other model is refused (CDB_E_UNSUPPORTED) rather than written partly in
+ * the clear. */
+cdb_status cdb_db_create_store_in_enclave(cdb_db *db, const char *name, size_t len, uint32_t model,
+                                          uint64_t enclave_id, uint64_t *id);
+/* CR5 page-write helper (internal): stamp a page header with the store's
+ * encryption domain + current key version so cdb_pager_write encrypts it at rest.
+ * Public store (domain 0) -> unchanged; enclave store whose key is not open ->
+ * CDB_E_SECURITY. */
+cdb_status cdb_db_domain_stamp(cdb_db *db, uint64_t store_id, cdb_page_header *h);
+/* CR5: the store's encryption domain (0 = public), for binding a store's indexes
+ * to the domain (cdb_index_set_domain). Model-layer only, never inside the pager. */
+uint64_t cdb_db_store_domain(cdb_db *db, uint64_t store_id);
 cdb_status cdb_db_find_store(cdb_db *db, const char *name, size_t len, uint64_t *id, int *found);
 cdb_status cdb_db_drop_store(cdb_db *db, uint64_t id);
 cdb_status cdb_db_add_schema(cdb_db *db, uint64_t store_id, const void *schema, size_t len,
