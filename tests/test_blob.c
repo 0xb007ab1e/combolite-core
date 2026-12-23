@@ -528,6 +528,52 @@ static void test_db_blob_enclave(void)
     TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
 }
 
+/* S3 (multi-version keyed content hash): a blob's content HMAC is keyed by the
+ * enclave content-hash subkey of the version that wrote it. After a key rotation
+ * the blob must still verify -- the read recovers the version from the first page's
+ * recorded key version (S1) and derives that version's subkey. Red->green: before
+ * this slice the read used the current (post-rotation) subkey and failed HMAC
+ * verification. */
+static void test_db_blob_enclave_rotation(void)
+{
+    cdb_header h = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    uint64_t enclave_id = 42;
+
+    cdb_blob_writer writer;
+    cdb_blob_reader reader;
+    cdb_blob_ref ref;
+    const char *doc = "Blob written under enclave key version 1, read after a rotation to version 2.";
+    size_t len = strlen(doc);
+    char out_buf[128];
+    size_t bytes_read = 0;
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "test_b_enc_rot", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_enclave_attach(&db, enclave_id, "env://CDB_TEST_ENC"));
+
+    /* Write a blob under version 1 (HMAC keyed by v1's content-hash subkey). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_begin(&db, enclave_id, scratch_buf, &writer));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_chunk(&writer, doc, len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_write_end(&writer, &ref));
+
+    /* Rotate the enclave key to version 2 (random new key). */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enclave_id, NULL));
+    TEST_ASSERT_EQUAL_UINT32(2u, db.enclaves[0].key_version);
+
+    /* The blob still verifies and reads back intact under the old version's subkey. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_blob_read_begin(&db, enclave_id, &ref, page_buf, 1, &reader));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_blob_read_chunk(&reader, out_buf, sizeof(out_buf), &bytes_read));
+    TEST_ASSERT_EQUAL_UINT64(len, bytes_read);
+    out_buf[bytes_read] = '\0';
+    TEST_ASSERT_EQUAL_STRING(doc, out_buf);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_blob_read_end(&reader));
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -541,5 +587,6 @@ int main(void)
     RUN_TEST(test_blob_multipart_journal);
     RUN_TEST(test_db_blob_high_level);
     RUN_TEST(test_db_blob_enclave);
+    RUN_TEST(test_db_blob_enclave_rotation);
     return UNITY_END();
 }

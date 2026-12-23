@@ -51,6 +51,7 @@ typedef struct cdb_blob_writer {
     size_t curr_page_fill;
     uint8_t *scratch; /* Exactly p->page_size bytes */
     int is_enclave;
+    uint32_t key_version; /* S3: enclave key version stamped on each blob page (0 = public) */
     int is_open;
     void *db; /* the cdb_db whose lock cdb_db_blob_* calls take; NULL outside one */
 } cdb_blob_writer;
