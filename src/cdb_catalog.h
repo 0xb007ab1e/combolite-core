@@ -169,6 +169,13 @@ cdb_status cdb_catalog_create_store_ex(cdb_catalog *cat, const char *name, size_
  * validates domain_id is a live, open enclave before calling. */
 cdb_status cdb_catalog_create_store_domained(cdb_catalog *cat, const char *name, size_t len,
                                              uint32_t model, uint64_t domain_id, uint64_t *id);
+/* As create_store_ex (a store with settings), but also records domain_id (M27 CR5b):
+ * for a relational table created in an enclave, whose settings carry the row-group /
+ * index roots. The caller validates domain_id is a live, open enclave. */
+cdb_status cdb_catalog_create_store_ex_domained(cdb_catalog *cat, const char *name, size_t len,
+                                                uint32_t model, const void *vector,
+                                                size_t vector_len, uint64_t domain_id,
+                                                uint64_t *id);
 /* As create_store, but the store declares a PAGE SIZE (ADR-0008 C3): page_log2 is
  * recorded in the store's cdb_store_info.page_log2, and when it differs from the
  * file default the matching page-size zone is created (share-zone-by-size, at most

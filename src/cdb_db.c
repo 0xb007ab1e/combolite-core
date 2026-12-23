@@ -354,6 +354,11 @@ uint64_t cdb_db_store_domain(cdb_db *db, uint64_t store_id)
     return store_domain(db, store_id);
 }
 
+int cdb_db_enclave_is_open(cdb_db *db, uint64_t enclave_id)
+{
+    return enclave_id != 0 && enclave_index(db, enclave_id) >= 0;
+}
+
 cdb_status cdb_db_domain_stamp(cdb_db *db, uint64_t store_id, cdb_page_header *h)
 {
     uint64_t domain = store_domain(db, store_id);

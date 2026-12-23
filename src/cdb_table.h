@@ -100,6 +100,15 @@ size_t cdb_table_buffers_size(size_t page_size, size_t doc_max);
 cdb_status cdb_table_create(cdb_db *db, const char *name, size_t len, const cdb_table_def *def,
                             uint64_t *store);
 
+/* Creates a table inside an enclave (M27 CR5b): identical to cdb_table_create, but
+ * the store records enclave_id as its domain, so every page the table writes -- its
+ * row-group, pending and secondary indexes, and (via the document layer) its row
+ * bodies -- is encrypted at rest under the enclave's key. The enclave must be open
+ * (CDB_E_SECURITY otherwise); enclave_id 0 is CDB_E_INVALID_ARG. */
+cdb_status cdb_table_create_in_enclave(cdb_db *db, const char *name, size_t len,
+                                       const cdb_table_def *def, uint64_t enclave_id,
+                                       uint64_t *store);
+
 /* The current columns, in field-ID order; *n is their count (at most cap
  * are copied). Also the current schema version and keep setting. */
 cdb_status cdb_table_describe(cdb_db *db, uint64_t store, cdb_table_column_info *cols, unsigned cap,

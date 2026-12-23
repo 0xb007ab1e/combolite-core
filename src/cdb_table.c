@@ -51,6 +51,23 @@ typedef struct cdb_table_idx idx;
 
 static cdb_status rowgroups(cdb_db *db, uint64_t store, cdb_rg *g);
 static cdb_status fold_pending(cdb_db *db, table *t);
+
+/* M27 CR5b: bind the table's own indexes (row-group, pending, and every secondary)
+ * to the table's enclave domain, so cdb_index seals their node + overflow pages at
+ * rest under the enclave key. A no-op for a public table (domain 0). Called after a
+ * load opens the indexes and after a create makes them; idempotent. */
+static void table_bind_domain(cdb_db *db, table *t)
+{
+    unsigned i;
+    if (t->domain_id == 0)
+        return;
+    if (t->layout == CDB_TABLE_LAYOUT_COLUMN) {
+        cdb_index_set_domain(&t->groups, db, t->domain_id);
+        cdb_index_set_domain(&t->pending, db, t->domain_id);
+    }
+    for (i = 0; i < t->nidx; i++)
+        cdb_index_set_domain(&t->idx[i].ix, db, t->domain_id);
+}
 static cdb_status col_next_live(cdb_db *db, table *t, uint64_t after, uint64_t *out_entry,
                                 int *done);
 
@@ -376,6 +393,7 @@ static cdb_status table_get(cdb_db *db, uint64_t store, table **out)
         return s;
     t = (table *)v;
     t->slot.store_id = store;
+    t->domain_id = info.domain_id; /* CR5b: 0 public, else the enclave domain */
     if ((s = parse_settings(db, t, info.vector, info.vector_len)) != CDB_OK)
         return s;
     t->version = info.schema_version;
@@ -387,6 +405,7 @@ static cdb_status table_get(cdb_db *db, uint64_t store, table **out)
             || (s = parse_schema(db, t, tbuf(db, T_OTHER), len)) != CDB_OK)
             return s == CDB_E_NOT_FOUND ? CDB_E_CORRUPT : s;
     }
+    table_bind_domain(db, t); /* CR5b: encrypt the table's indexes at rest */
     t->slot.in_use = 1;
     cdb_slots_touch(db, &db->table_slots, t);
     *out = t;
@@ -1715,6 +1734,7 @@ static cdb_status add_index(cdb_db *db, uint64_t store, table *t, const uint64_t
                               &db->cfg.catalog_work))
         != CDB_OK)
         return s;
+    cdb_index_set_domain(&x->ix, db, t->domain_id); /* CR5b: encrypt before any put */
     /* #40 FR1: once cdb_index_create has allocated the index's pages, every
      * failure path (a duplicate on a unique index, or any mid-fill error)
      * must reclaim them with cdb_index_drop. Without this the half-built
@@ -1795,14 +1815,32 @@ static cdb_status change(cdb_db *db, uint64_t store, change_fn fn, const void *a
 }
 
 static cdb_status table_create_in(cdb_db *db, const char *name, size_t len,
-                                  const cdb_table_def *def, uint64_t *store);
+                                  const cdb_table_def *def, uint64_t domain_id, uint64_t *store);
 
 cdb_status cdb_table_create(cdb_db *db, const char *name, size_t len, const cdb_table_def *def,
                             uint64_t *store)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = table_create_in(db, name, len, def, store);
+    r = table_create_in(db, name, len, def, 0u, store);
+    cdb_db_unlock(db);
+    return r;
+}
+
+cdb_status cdb_table_create_in_enclave(cdb_db *db, const char *name, size_t len,
+                                       const cdb_table_def *def, uint64_t enclave_id,
+                                       uint64_t *store)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    /* CR5b fail-closed: the enclave must be open so its page key is resident;
+     * otherwise the table's pages could not be encrypted. */
+    if (enclave_id == 0)
+        r = CDB_E_INVALID_ARG;
+    else if (!cdb_db_enclave_is_open(db, enclave_id))
+        r = CDB_E_SECURITY;
+    else
+        r = table_create_in(db, name, len, def, enclave_id, store);
     cdb_db_unlock(db);
     return r;
 }
@@ -1838,11 +1876,17 @@ static cdb_status table_create_staged(cdb_db *db, const char *name, size_t len,
     if (found)
         return CDB_E_EXISTS;
     /* The store, then its column IDs, then the primary key index and the
-     * settings, then the first schema version -- all staged into one commit. */
-    if ((s = encode_settings(db, t, 1, settings, sizeof settings, &slen)) != CDB_OK
-        || (s = cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_RELATIONAL, settings,
-                                            slen, store))
-               != CDB_OK)
+     * settings, then the first schema version -- all staged into one commit.
+     * CR5b: in an enclave (t->domain_id != 0) the record carries the domain so
+     * every page the table writes is encrypted at rest under the enclave key. */
+    if ((s = encode_settings(db, t, 1, settings, sizeof settings, &slen)) != CDB_OK)
+        return s;
+    s = t->domain_id != 0
+            ? cdb_catalog_create_store_ex_domained(&db->catalog, name, len, CDB_MODEL_RELATIONAL,
+                                                   settings, slen, t->domain_id, store)
+            : cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_RELATIONAL, settings,
+                                          slen, store);
+    if (s != CDB_OK)
         return s;
     for (i = 0; i < def->ncolumns; i++) {
         if ((s = cdb_catalog_field_id(&db->catalog, *store, def->columns[i].name,
@@ -1881,6 +1925,12 @@ static cdb_status table_create_staged(cdb_db *db, const char *name, size_t len,
         db->via_table = 0;
         return s;
     }
+    if (t->layout == CDB_TABLE_LAYOUT_COLUMN) {
+        /* CR5b: seal the row-group and pending indexes under the enclave key before
+         * any folds write into them (no-op for a public table). */
+        cdb_index_set_domain(&t->groups, db, t->domain_id);
+        cdb_index_set_domain(&t->pending, db, t->domain_id);
+    }
     if (def->npk > 0)
         s = add_index(db, *store, t, pk, def->npk, 1, 0);
     if (s == CDB_OK)
@@ -1891,7 +1941,7 @@ static cdb_status table_create_staged(cdb_db *db, const char *name, size_t len,
 }
 
 static cdb_status table_create_in(cdb_db *db, const char *name, size_t len,
-                                  const cdb_table_def *def, uint64_t *store)
+                                  const cdb_table_def *def, uint64_t domain_id, uint64_t *store)
 {
     size_t used = 0;
     unsigned i, j;
@@ -1925,6 +1975,7 @@ static cdb_status table_create_in(cdb_db *db, const char *name, size_t len,
     /* The table state is built here, checked before any catalog change;
      * the next use of the table loads its own copy from the catalog. */
     memset(t, 0, sizeof *t);
+    t->domain_id = domain_id; /* CR5b: threaded into the record + its indexes */
     t->keep = def->keep;
     if (def->layout > CDB_TABLE_LAYOUT_COLUMN)
         return CDB_E_INVALID_ARG;
