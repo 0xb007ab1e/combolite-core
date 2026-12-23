@@ -648,6 +648,12 @@ typedef struct cdb_db {
             uint8_t enclave_key[32];
         } kver[CDB_ENCLAVE_KEY_VERSIONS_MAX];
         unsigned kver_count;
+        /* G2 (14.3.4): the enclave's rotation policy, cached from the directory
+         * record at open/create so the write-time overdue check needs no catalog
+         * I/O. All 0 for a raw attached domain (no record, never overdue). */
+        uint64_t rotate_last;
+        uint64_t rotate_interval;
+        uint32_t rotate_overdue;
         int in_use;
     } enclaves[16];
     struct {
@@ -839,6 +845,13 @@ cdb_status cdb_db_create_store_in_enclave(cdb_db *db, const char *name, size_t l
  * Public store (domain 0) -> unchanged; enclave store whose key is not open ->
  * CDB_E_SECURITY. */
 cdb_status cdb_db_domain_stamp(cdb_db *db, uint64_t store_id, cdb_page_header *h);
+/* G2 (14.3.4): non-zero if the open enclave `domain` currently refuses writes --
+ * its key rotation is overdue and its effective overdue response is >= 2
+ * (refuse-writes, or the stricter refuse-open). A document write staged against
+ * such an enclave is rejected (CDB_E_SECURITY) before any page is written;
+ * reads are unaffected. The caller holds cdb_db_lock. Public store (domain 0) or
+ * raw attached domain -> 0 (never refused). */
+int cdb_db_enclave_writes_refused(cdb_db *db, uint64_t domain);
 /* CR5: the store's encryption domain (0 = public), for binding a store's indexes
  * to the domain (cdb_index_set_domain). Model-layer only, never inside the pager. */
 uint64_t cdb_db_store_domain(cdb_db *db, uint64_t store_id);

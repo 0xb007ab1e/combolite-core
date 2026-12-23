@@ -974,7 +974,8 @@ cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_in
 
 cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t new_version,
                                                const char *key_ref, size_t key_ref_len,
-                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE])
+                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
+                                               uint64_t now_ns)
 {
     cdb_enclave_info info;
     cdb_enclave_key_version *kv;
@@ -1017,6 +1018,7 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
     memcpy(kv->wrapped_key, wrapped_key, CDB_WRAPPED_KEY_SIZE);
     info.version_count++;
     info.cur_version = new_version;
+    info.rotate_last = now_ns; /* G2 (14.3.4): rotation restamps the overdue timer */
 
     if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
         return s;
