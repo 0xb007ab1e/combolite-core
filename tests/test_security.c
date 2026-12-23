@@ -501,6 +501,166 @@ static void test_enclave_rotate_crash_sweep(void)
     TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
 }
 
+/* M27 G6: an enclave can be dropped. cdb_db_drop_enclave marks its directory
+ * record CDB_ENCLAVE_DROPPED in one commit; the enclave is then logically absent
+ * -- open and a repeat drop both refuse with CDB_E_NOT_FOUND -- and the drop is
+ * durable across a reopen. This exercises the open-refuses-dropped guard in
+ * db_open_enclave_catalog_in, which no other path could reach before. */
+static void test_enclave_drop_refuses_open(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_drop", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+    /* Before the drop the enclave opens from its record. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    /* Drop it: the record is marked dropped and any open slot is wiped. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_drop_enclave(&db, enc));
+    /* Logically absent now: open and a second drop both refuse. */
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_db_open_enclave(&db, enc));
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_db_drop_enclave(&db, enc));
+    /* Durable: the drop survives a reopen. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_drop", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_E_NOT_FOUND, cdb_db_open_enclave(&db, enc));
+    /* The ID is not reused: creating another enclave gets a fresh ID. */
+    {
+        uint64_t enc2 = 0;
+        TEST_ASSERT_EQUAL_INT(CDB_OK,
+                              cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc2));
+        TEST_ASSERT_TRUE(enc2 != enc);
+    }
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* Crash sweep for the drop write sequence: a file with one enclave, then a drop,
+ * crashed at every mutating op in every fault mode. Recovery must see the enclave
+ * either intact (openable) or fully dropped (open refuses) -- never a torn state.
+ * The record's own primary/mirror pages keep the in-place update all-or-nothing. */
+static void enc_drop_setup(void)
+{
+    cdb_header hh = settings();
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdropcrash", &cfg, &hh));
+    TEST_ASSERT_EQUAL_INT(CDB_OK,
+                          cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &g_enc));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static cdb_status enc_drop_work(void)
+{
+    cdb_status s;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    if ((s = cdb_db_open(&db, &env, "encdropcrash", &cfg, NULL)) != CDB_OK
+        || (s = cdb_db_drop_enclave(&db, 1u)) != CDB_OK)
+        return s; /* db is left for the reboot, as the create sweep does */
+    return cdb_db_close(&db);
+}
+
+static void enc_drop_check(void)
+{
+    cdb_status s;
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "encdropcrash", &cfg, NULL));
+    /* The enclave is deterministically ID 1 (the file's first object). Open is the
+     * oracle: it carries the dropped guard, so OK means not-yet-dropped and
+     * NOT_FOUND means dropped -- both consistent post-crash, nothing in between. */
+    s = cdb_db_open_enclave(&db, 1u);
+    TEST_ASSERT_TRUE(s == CDB_OK || s == CDB_E_NOT_FOUND);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+static void test_enclave_drop_crash_sweep(void)
+{
+    const cdb_crash_mode modes[4] = { CDB_CRASH_DROP_UNSYNCED, CDB_CRASH_KEEP_PREFIX,
+                                      CDB_CRASH_TORN, CDB_CRASH_REORDER };
+    const size_t tears[3] = { 0, 30, 300 };
+    uint64_t total, op, base;
+    unsigned runs = 0;
+    int m;
+
+    enc_drop_setup();
+    base = fe.clock.ops;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, enc_drop_work());
+    total = fe.clock.ops - base;
+    {
+        char msg[64];
+        snprintf(msg, sizeof msg, "enclave drop crash points: %u", (unsigned)total);
+        TEST_MESSAGE(msg);
+    }
+    cdb_faultenv_reboot(&fe);
+    enc_drop_check();
+
+    for (op = 1; op <= total; op++) {
+        for (m = 0; m < 4; m++) {
+            size_t t, nt = modes[m] == CDB_CRASH_TORN ? 3 : 1;
+            for (t = 0; t < nt; t++) {
+                init_env();
+                enc_drop_setup();
+                cdb_faultenv_arm(&fe, op, modes[m], modes[m] == CDB_CRASH_KEEP_PREFIX ? 1 : 0,
+                                 tears[t]);
+                (void)enc_drop_work();
+                cdb_faultenv_reboot(&fe);
+                enc_drop_check();
+                runs++;
+            }
+        }
+    }
+    TEST_ASSERT_EQUAL_UINT((unsigned)(total * 6u), runs);
+}
+
+/* M27 G7: the enclave directory record survives corruption of the catalog's body
+ * index root via the mirror tree (spec 3.5 body/mirror fall-back). Enclaves are
+ * keyed in the shared catalog index (get_either reads body, else mirror), so a
+ * damaged body root must not lose the enclave. The control (both roots damaged)
+ * proves the mirror -- not a harmless flip -- is what carried the read. */
+static void test_enclave_record_body_mirror_fallback(void)
+{
+    cdb_header h = settings();
+    cdb_enclave_info rec;
+    cdb_anchor_entry eb, em;
+    cdb_faultdev *dev;
+    uint64_t enc = 0, pb, pm;
+    cdb_status s;
+
+    cfg.master_key_uri = "env://CDB_TEST_MK";
+    cfg.aead_alg = CDB_AEAD_AES_256_GCM;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_recmir", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 0u, 0u, &enc));
+    /* Physical pages of the catalog body and mirror index roots. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_lookup(&db.pager, db.pager.catroot.body_root, &eb));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_pager_lookup(&db.pager, db.pager.catroot.mirror_root, &em));
+    pb = eb.phys;
+    pm = em.phys;
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    dev = cdb_faultenv_device(&fe, "sec_recmir.cdbarch");
+    TEST_ASSERT_NOT_NULL(dev);
+    /* Damage the body index root; the enclave record is still found via the mirror. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_faultdev_flip_bit(dev, pb * (uint64_t)PAGE + 200u, 1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "sec_recmir", &cfg, NULL));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, enc, &rec));
+    TEST_ASSERT_EQUAL_UINT64(enc, rec.id);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Control: damage the mirror root too. With both trees corrupt the enclave
+     * record can no longer be served -- proving the mirror carried the read above. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_faultdev_flip_bit(dev, pm * (uint64_t)PAGE + 200u, 1));
+    s = cdb_db_open(&db, &env, "sec_recmir", &cfg, NULL);
+    if (s == CDB_OK) {
+        TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, cdb_catalog_get_enclave(&db.catalog, enc, &rec));
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+    } else {
+        TEST_ASSERT_NOT_EQUAL_INT(CDB_OK, s);
+    }
+}
+
 /* M27 Slice C: cdb_db_open_enclave opens from the directory record (spec 14.3.4,
  * 14.3.5). The caller gives only the ID; the record's stored key reference is
  * resolved (no caller reference), and the derived key is authenticated against a
@@ -1506,6 +1666,9 @@ int main(void)
     RUN_TEST(test_enclave_root_pages);
     RUN_TEST(test_enclave_create_crash_sweep);
     RUN_TEST(test_enclave_rotate_crash_sweep);
+    RUN_TEST(test_enclave_drop_refuses_open);
+    RUN_TEST(test_enclave_drop_crash_sweep);
+    RUN_TEST(test_enclave_record_body_mirror_fallback);
     RUN_TEST(test_enclave_open_from_record);
     RUN_TEST(test_enclave_rotation_refuse_open);
     RUN_TEST(test_enclave_open_wrong_root_fails_closed);

@@ -1025,6 +1025,47 @@ cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, ui
     return finish(cat, cat->pager->catroot.next_object_id);
 }
 
+/* Drop an enclave: set CDB_ENCLAVE_DROPPED on its directory record in one
+ * commit. The record and its ID stay (IDs are never reused); its data/root
+ * pages are NOT reclaimed here (deferred, same block as S3b compaction). A
+ * dropped enclave is logically absent: open refuses it with CDB_E_NOT_FOUND.
+ * Enclaves are keyed by ID only (no name), so there is no name key to remove.
+ * CDB_E_NOT_FOUND if the ID is not an enclave or is already dropped. */
+cdb_status cdb_catalog_drop_enclave(cdb_catalog *cat, uint64_t id)
+{
+    cdb_enclave_info info;
+    const uint8_t *p;
+    uint8_t ref[REF_SIZE];
+    size_t len, vlen;
+    int found;
+    key k;
+    cdb_status s;
+
+    if ((s = k_object(&k, id)) != CDB_OK)
+        return s;
+    if ((s = get_either(cat, &k, ref, REF_SIZE, &vlen, &found)) != CDB_OK)
+        return s;
+    if (!found)
+        return CDB_E_NOT_FOUND;
+    if (vlen != REF_SIZE)
+        return CDB_E_CORRUPT;
+    if ((s = read_record(cat, ref, &p, &len)) != CDB_OK)
+        return s;
+    if ((s = decode_enclave(cat, p, len, &info)) != CDB_OK)
+        return s;
+    if (info.id != id)
+        return CDB_E_CORRUPT;
+    if (info.flags & CDB_ENCLAVE_DROPPED)
+        return CDB_E_NOT_FOUND; /* already dropped: logically absent */
+
+    info.flags |= CDB_ENCLAVE_DROPPED;
+    if ((s = encode_enclave(cat, &info, &len)) != CDB_OK)
+        return s;
+    if ((s = write_record(cat, ref, 0, cat->page, len)) != CDB_OK)
+        return s;
+    return finish(cat, cat->pager->catroot.next_object_id);
+}
+
 cdb_status cdb_catalog_put_wrapped_kek(cdb_catalog *cat,
                                        const uint8_t wrapped_kek[CDB_WRAPPED_KEY_SIZE])
 {

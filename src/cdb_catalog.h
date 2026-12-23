@@ -205,6 +205,10 @@ cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_in
 cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t new_version,
                                                const char *key_ref, size_t key_ref_len,
                                                const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]);
+/* Mark an enclave dropped (sets CDB_ENCLAVE_DROPPED in its directory record, one
+ * commit; record + ID retained, pages not reclaimed). Not-an-enclave or
+ * already-dropped -> CDB_E_NOT_FOUND. */
+cdb_status cdb_catalog_drop_enclave(cdb_catalog *cat, uint64_t id);
 /* G4 (ADR-0022): the key-encryption key (KEK) envelope. The database's single KEK
  * wraps every enclave key; the KEK itself is stored once, wrapped under the master
  * key, as a catalog singleton (body key 0B). put replaces it and commits; get reads
