@@ -4759,6 +4759,40 @@ cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotat
     return r;
 }
 
+/* Drop an enclave: mark its directory record CDB_ENCLAVE_DROPPED (one commit)
+ * so open refuses it (CDB_E_NOT_FOUND, logically absent). The record and ID
+ * stay; data/root pages are not reclaimed yet (deferred with S3b compaction).
+ * Updates only the public record -- no key material is touched -- so it needs no
+ * master key. On success any open in-memory slot is wiped so later writes to the
+ * domain fail closed. CDB_E_NOT_FOUND if the ID is not an enclave or already
+ * dropped. */
+static cdb_status db_drop_enclave_in(cdb_db *db, uint64_t enclave_id)
+{
+    int idx;
+    cdb_status s;
+
+    if (db == NULL || enclave_id == 0)
+        return CDB_E_INVALID_ARG;
+    if ((s = catalog_ready(db)) != CDB_OK)
+        return s;
+    s = finish_archive_op(db, cdb_catalog_drop_enclave(&db->catalog, enclave_id));
+    if (s != CDB_OK)
+        return s;
+    idx = enclave_index(db, enclave_id);
+    if (idx >= 0)
+        cdb_crypto_wipe((uint8_t *)&db->enclaves[idx], sizeof db->enclaves[idx]);
+    return CDB_OK;
+}
+
+cdb_status cdb_db_drop_enclave(cdb_db *db, uint64_t enclave_id)
+{
+    cdb_status r;
+    cdb_db_lock(db);
+    r = db_drop_enclave_in(db, enclave_id);
+    cdb_db_unlock(db);
+    return r;
+}
+
 /* M27 (spec 12.8, 14.3.4): an enclave is now a persistent catalog object. Its
  * ID is assigned from the shared object counter, not by the caller; a public
  * directory record (the key reference, rotation state, and -- from a later

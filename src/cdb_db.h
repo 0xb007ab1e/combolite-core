@@ -886,6 +886,12 @@ cdb_status cdb_db_scrub(cdb_db *db, uint64_t budget, int *pass_done);
  * change). */
 cdb_status cdb_db_create_enclave(cdb_db *db, const char *key_ref, uint64_t rotate_interval,
                                  uint32_t rotate_overdue, uint64_t *out_enclave_id);
+/* Drops an enclave: marks its directory record dropped in one commit so a later
+ * open refuses it (CDB_E_NOT_FOUND). The record and ID are retained (IDs never
+ * reuse); the enclave's data and root pages are NOT reclaimed yet. Any open
+ * in-memory slot for it is wiped. Updates only the public record, so no master
+ * key is needed. CDB_E_NOT_FOUND if the ID is not an enclave or already dropped. */
+cdb_status cdb_db_drop_enclave(cdb_db *db, uint64_t enclave_id);
 /* Opens an existing enclave from its directory record (spec 14.3.4, 14.3.5): the
  * record is the source of truth, so the caller supplies only the ID. The record's
  * current-version key reference is resolved (never a caller-supplied one), the
