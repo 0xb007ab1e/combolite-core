@@ -364,6 +364,127 @@ static void test_public_document_crash_sweep(void)
         }
 }
 
+/* ------------------------------------------------------ G2 refuse-writes */
+
+#define G2_DAY_NS 86400000000000ULL
+
+/* A small canonical cdb_value object body (spec 14.9.3). */
+static size_t g2_body(uint8_t *buf, size_t cap, const char *s)
+{
+    cdb_value_writer w;
+    cdb_value_writer_init(&w, buf, cap, CDB_ORDER_LITTLE, CDB_DECIMAL_COMPACT);
+    cdb_value_begin_object(&w);
+    cdb_value_field(&w, 1);
+    cdb_value_write_string(&w, s, strlen(s));
+    cdb_value_end_object(&w);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, w.error);
+    return cdb_value_writer_len(&w);
+}
+
+/* One document write attempt in its own transaction, expecting `want`. Each op is
+ * isolated so a refusal on one cannot be mistaken for a poisoned transaction. */
+#define G2_INSERT(store, body, len, want)                                                   \
+    do {                                                                                     \
+        uint64_t g2e = 0u;                                                                   \
+        TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));            \
+        TEST_ASSERT_EQUAL_INT((want), cdb_doc_insert(&db, (store), "s", 1, (body), (len), &g2e)); \
+        TEST_ASSERT_EQUAL_INT(CDB_OK, (want) == CDB_OK ? cdb_tx_commit(&db) : cdb_tx_abort(&db)); \
+    } while (0)
+
+/* G2 (14.3.4): an enclave whose key rotation is overdue and whose response is
+ * refuse-writes (2) rejects every document write, fail-closed, while still
+ * serving reads; rotating the key (the remediation) restamps the timer and
+ * writes resume. The red->green core of the gap. */
+static void test_enclave_overdue_refuses_writes(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u, store = 0u, e1 = 0u;
+    uint8_t body[128];
+    size_t body_len, blen = 0u, slen = 0u;
+    int64_t t0 = (int64_t)(1000ULL * G2_DAY_NS);
+
+    setenv("CDB_TEST_ENC_V2",
+           "22334455667788990011bbccddeeff0022334455667788990011bbccddeeff00", 1);
+    body_len = g2_body(body, sizeof body, "payload");
+
+    cdb_faultenv_set_time(&fe, 1, t0);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "g2refuse", &cfg, &h));
+    /* Interval 10 days, response 2 = refuse-writes. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 10ULL * G2_DAY_NS, 2u, &enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_store_in_enclave(&db, "secrets", 7, CDB_MODEL_DOCUMENT, enc, &store));
+
+    /* Not overdue yet: a write succeeds and gives an entry to target later. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_insert(&db, store, "s", 1, body, body_len, &e1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_commit(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* 11 days on. A reopen re-anchors the monotonic coord clock to the new time,
+     * so the enclave is now overdue; response 2 still permits the open itself. */
+    cdb_faultenv_set_time(&fe, 1, t0 + (int64_t)(11ULL * G2_DAY_NS));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "g2refuse", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+
+    /* Every document write is refused before staging. */
+    G2_INSERT(store, body, body_len, CDB_E_SECURITY);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_doc_replace(&db, store, e1, "s", 1, body, body_len));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_abort(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_begin(&db, CDB_DURABILITY_DEFAULT));
+    TEST_ASSERT_EQUAL_INT(CDB_E_SECURITY, cdb_doc_delete(&db, store, e1));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_tx_abort(&db));
+
+    /* Reads are unaffected while overdue. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_doc_get(&db, store, e1, 0u, out, sizeof out, &blen,
+                                              summary_out, sizeof summary_out, &slen, NULL));
+
+    /* Remediation: rotating the key restamps rotate_last, clearing overdue, so
+     * writes resume. Without the in-memory reset this would stay refused. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_rotate_enclave_key(&db, enc, "env://CDB_TEST_ENC_V2"));
+    G2_INSERT(store, body, body_len, CDB_OK);
+
+    /* The reset is durable: reopen (still at t0+11d) and the remediation holds --
+     * the record's rotate_last was persisted, not only the in-memory slot. Without
+     * the catalog reset the reopened enclave would read as overdue again. */
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "g2refuse", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    G2_INSERT(store, body, body_len, CDB_OK);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
+/* The response threshold: a warn (1) enclave that is overdue still accepts writes
+ * -- only >= 2 refuses. Pairs with the refuse-writes test to pin the boundary. */
+static void test_enclave_overdue_warn_allows_writes(void)
+{
+    cdb_header h = settings();
+    uint64_t enc = 0u, store = 0u;
+    uint8_t body[128];
+    size_t body_len;
+    int64_t t0 = (int64_t)(1000ULL * G2_DAY_NS);
+
+    body_len = g2_body(body, sizeof body, "payload");
+    cdb_faultenv_set_time(&fe, 1, t0);
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "g2warn", &cfg, &h));
+    /* Interval 10 days, response 1 = warn. */
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_enclave(&db, "env://CDB_TEST_ENC", 10ULL * G2_DAY_NS, 1u, &enc));
+    TEST_ASSERT_EQUAL_INT(
+        CDB_OK, cdb_db_create_store_in_enclave(&db, "notes", 5, CDB_MODEL_DOCUMENT, enc, &store));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+
+    /* Overdue after the reopen, but warn (1) does not refuse: the write succeeds. */
+    cdb_faultenv_set_time(&fe, 1, t0 + (int64_t)(99ULL * G2_DAY_NS));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open(&db, &env, "g2warn", &cfg, &h));
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_open_enclave(&db, enc));
+    G2_INSERT(store, body, body_len, CDB_OK);
+
+    TEST_ASSERT_EQUAL_INT(CDB_OK, cdb_db_close(&db));
+}
+
 int main(void)
 {
     UNITY_BEGIN();
@@ -371,5 +492,7 @@ int main(void)
     RUN_TEST(test_enclave_document_encrypted_at_rest);
     RUN_TEST(test_public_document_crash_sweep);
     RUN_TEST(test_enclave_document_crash_sweep);
+    RUN_TEST(test_enclave_overdue_refuses_writes);
+    RUN_TEST(test_enclave_overdue_warn_allows_writes);
     return UNITY_END();
 }

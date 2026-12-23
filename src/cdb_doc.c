@@ -2216,6 +2216,14 @@ static cdb_status tx_pool(cdb_db *db, uint64_t store, struct cdb_doc_pool **pool
         return CDB_E_UNSUPPORTED;
     if ((s = doc_pool(db, store, pool)) != CDB_OK)
         return s;
+    /* G2 (14.3.4): refuse a write to an enclave store whose key rotation is overdue
+     * and whose response is refuse-writes (2) or the stricter refuse-open (3).
+     * tx_pool is the single staging chokepoint for every document mutation
+     * (insert/replace/patch/delete), reached before any page is staged -- so the
+     * check never runs in the apply hook, which must not fail for a logical reason
+     * during recovery. Public stores (domain 0) are unaffected. */
+    if ((*pool)->domain_id != 0u && cdb_db_enclave_writes_refused(db, (*pool)->domain_id))
+        return CDB_E_SECURITY;
     return schema_load(db, *pool, guarded);
 }
 

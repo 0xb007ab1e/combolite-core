@@ -4869,6 +4869,11 @@ static cdb_status db_create_enclave_in(cdb_db *db, const char *key_ref, uint64_t
     db->enclaves[free_idx].enclave_id = new_id;
     db->enclaves[free_idx].key_version = 1;
     db->enclaves[free_idx].kver_count = 0; /* fresh slot: version 1 recorded next (S1) */
+    /* G2: cache the rotation policy so the write-time overdue check needs no I/O.
+     * rotate_last starts at creation time (14.3.4), reset on each key rotation. */
+    db->enclaves[free_idx].rotate_last = now_ns;
+    db->enclaves[free_idx].rotate_interval = rotate_interval;
+    db->enclaves[free_idx].rotate_overdue = rotate_overdue;
     s = enclave_set_key(db, free_idx, raw_key);
     if (s == CDB_OK)
         s = enclave_record_version(db, free_idx, 1u, raw_key);
@@ -4906,25 +4911,27 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id);
 /* The enclave's effective rotation interval in ns: its own (field 20), or -- when
  * 0 -- the database configuration's default (rotation_interval_days, 12.4), with
  * the days->ns conversion overflow-guarded. 0 means no timer (never overdue). */
-static uint64_t enclave_rotation_interval_ns(cdb_db *db, const cdb_enclave_info *rec)
+/* Effective rotation interval in ns from an enclave's own field (0 = fall back to
+ * the database default rotation_interval_days, 12.4), with the days->ns conversion
+ * overflow-guarded. 0 means no timer (never overdue). */
+static uint64_t effective_rotation_interval_ns(const cdb_db *db, uint64_t own_interval)
 {
     const uint64_t NS_PER_DAY = 86400000000000ULL;
     uint64_t days;
-    if (rec->rotate_interval != 0)
-        return rec->rotate_interval;
+    if (own_interval != 0)
+        return own_interval;
     days = db->rotation_interval_days;
     if (days == 0)
         return 0;
     return days > UINT64_MAX / NS_PER_DAY ? UINT64_MAX : days * NS_PER_DAY;
 }
 
-/* The enclave's effective overdue response (14.3.4): its own (field 20), or --
- * when 0 -- the database policy mapped onto the 1 warn / 2 refuse-writes /
- * 3 refuse-open scale. */
-static uint32_t enclave_overdue_response(const cdb_db *db, const cdb_enclave_info *rec)
+/* Effective overdue response (14.3.4) from an enclave's own field (0 = fall back to
+ * the database policy), on the 1 warn / 2 refuse-writes / 3 refuse-open scale. */
+static uint32_t effective_overdue_response(const cdb_db *db, uint32_t own_resp)
 {
-    if (rec->rotate_overdue != 0)
-        return rec->rotate_overdue;
+    if (own_resp != 0)
+        return own_resp;
     switch (db->rotation_policy) {
     case CDB_ROTATION_REFUSE_OPEN:
         return 3u;
@@ -4936,17 +4943,43 @@ static uint32_t enclave_overdue_response(const cdb_db *db, const cdb_enclave_inf
     }
 }
 
-/* Whether the enclave's key rotation is overdue: the environment's clock is past
- * rotate_last by more than the effective interval (12.4). The coord clock is
- * monotonic-backed, so a backward wall-clock jump cannot make this flap (14.4.4). */
-static int enclave_rotation_overdue(cdb_db *db, const cdb_enclave_info *rec)
+/* Whether a key rotation is overdue: the environment's clock is past rotate_last
+ * by more than the effective interval (12.4). The coord clock is monotonic-backed,
+ * so a backward wall-clock jump cannot make this flap (14.4.4). */
+static int rotation_is_overdue(cdb_db *db, uint64_t rotate_last, uint64_t own_interval)
 {
-    uint64_t iv = enclave_rotation_interval_ns(db, rec);
+    uint64_t iv = effective_rotation_interval_ns(db, own_interval);
     int64_t now = cdb_coord_clock(&db->coord);
     uint64_t un = now > 0 ? (uint64_t)now : 0u;
     if (iv == 0)
         return 0;
-    return un > rec->rotate_last && (un - rec->rotate_last) > iv;
+    return un > rotate_last && (un - rotate_last) > iv;
+}
+
+static uint32_t enclave_overdue_response(const cdb_db *db, const cdb_enclave_info *rec)
+{
+    return effective_overdue_response(db, rec->rotate_overdue);
+}
+
+static int enclave_rotation_overdue(cdb_db *db, const cdb_enclave_info *rec)
+{
+    return rotation_is_overdue(db, rec->rotate_last, rec->rotate_interval);
+}
+
+/* G2 (14.3.4): writes are refused to an open enclave whose key rotation is overdue
+ * and whose effective overdue response is >= 2 (refuse-writes, or the stricter
+ * refuse-open). Resolved entirely from the slot's cached rotation policy + the
+ * monotonic clock -- no catalog I/O, so it is cheap per write op. An unopened
+ * domain, a public store (domain 0), or a raw attached domain (no policy,
+ * interval 0) is never refused. */
+int cdb_db_enclave_writes_refused(cdb_db *db, uint64_t domain)
+{
+    int i = enclave_index(db, domain);
+    if (i < 0)
+        return 0;
+    if (!rotation_is_overdue(db, db->enclaves[i].rotate_last, db->enclaves[i].rotate_interval))
+        return 0;
+    return effective_overdue_response(db, db->enclaves[i].rotate_overdue) >= 2u;
 }
 
 cdb_status cdb_db_open_enclave(cdb_db *db, uint64_t enclave_id)
@@ -5016,6 +5049,10 @@ static cdb_status db_open_enclave_catalog_in(cdb_db *db, uint64_t enclave_id)
     db->enclaves[idx].enclave_id = enclave_id;
     db->enclaves[idx].key_version = rec.cur_version;
     db->enclaves[idx].kver_count = 0;
+    /* G2: cache the rotation policy from the record for the write-time check. */
+    db->enclaves[idx].rotate_last = rec.rotate_last;
+    db->enclaves[idx].rotate_interval = rec.rotate_interval;
+    db->enclaves[idx].rotate_overdue = rec.rotate_overdue;
     /* S1: unwrap EVERY in-use version's key under the KEK into kver[], so a page
      * written under an older version still decrypts after a rotation; set the
      * current version's active subkeys. A bad ICV / wrong master key fails closed
@@ -5099,6 +5136,12 @@ static cdb_status db_open_enclave_in(cdb_db *db, uint64_t enclave_id, const char
     if (db->enclaves[idx].key_version == 0)
         db->enclaves[idx].key_version = 1;
     db->enclaves[idx].kver_count = 0;
+    /* G2: a raw attached domain has no directory record and no rotation policy,
+     * so it is never overdue -- clear the cached fields on this (possibly reused)
+     * slot so stale policy can never refuse its writes. */
+    db->enclaves[idx].rotate_last = 0;
+    db->enclaves[idx].rotate_interval = 0;
+    db->enclaves[idx].rotate_overdue = 0;
     s = enclave_set_key(db, idx, raw_key);
     if (s == CDB_OK) /* S1: the raw path holds the single current version */
         s = enclave_record_version(db, idx, db->enclaves[idx].key_version, raw_key);
@@ -5209,6 +5252,7 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
     const char *ref;
     size_t ref_len;
     uint32_t new_version;
+    uint64_t now_ns;
     cdb_status s;
 
     if (db == NULL || enclave_id == 0)
@@ -5240,6 +5284,10 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
     }
 
     new_version = (uint32_t)(db->enclaves[idx].key_version + 1u);
+    /* G2: a rotation is the remediation for an overdue enclave, so it restamps the
+     * rotation timer (14.3.4). The monotonic-backed coord clock is the same source
+     * the overdue check reads, so the enclave is no longer overdue after this. */
+    now_ns = (uint64_t)cdb_coord_clock(&db->coord);
 
     /* A catalog-backed enclave (cdb_db_create_enclave) persists the rotation; a raw
      * attached domain (cdb_db_enclave_attach) has no directory record, so it rotates
@@ -5269,7 +5317,7 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
             s = cdb_crypto_wrap_key(db->kek, raw_key, wrapped);
         if (s == CDB_OK)
             s = cdb_catalog_add_enclave_key_version(&db->catalog, enclave_id, new_version, ref,
-                                                    ref_len, wrapped);
+                                                    ref_len, wrapped, now_ns);
         cdb_crypto_wipe(wrapped, sizeof wrapped);
     } else if (s == CDB_E_NOT_FOUND) {
         s = CDB_OK; /* raw attached domain: in-memory rotation only */
@@ -5283,6 +5331,7 @@ static cdb_status db_rotate_enclave_key_in(cdb_db *db, uint64_t enclave_id,
      * version's raw key for multi-version page decryption, make it current, and bump
      * the live version. */
     db->enclaves[idx].key_version = new_version;
+    db->enclaves[idx].rotate_last = now_ns; /* G2: overdue cleared in memory too */
     s = enclave_record_version(db, idx, new_version, raw_key);
     if (s == CDB_OK)
         s = enclave_set_key(db, idx, raw_key);

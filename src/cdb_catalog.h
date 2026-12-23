@@ -202,9 +202,13 @@ cdb_status cdb_catalog_get_enclave(cdb_catalog *cat, uint64_t id, cdb_enclave_in
  * CDB_E_OVERFLOW once CDB_ENCLAVE_KEY_VERSIONS_MAX is reached or the record would
  * exceed a catalog page (fail-closed, nothing persisted); CDB_E_INVALID_ARG for a
  * non-increasing version or a bad argument. */
+/* Appends a new current key version to an enclave's directory record (one commit)
+ * and restamps rotate_last to now_ns, so a rotation clears an overdue state (G2,
+ * 14.3.4). */
 cdb_status cdb_catalog_add_enclave_key_version(cdb_catalog *cat, uint64_t id, uint32_t new_version,
                                                const char *key_ref, size_t key_ref_len,
-                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE]);
+                                               const uint8_t wrapped_key[CDB_WRAPPED_KEY_SIZE],
+                                               uint64_t now_ns);
 /* Mark an enclave dropped (sets CDB_ENCLAVE_DROPPED in its directory record, one
  * commit; record + ID retained, pages not reclaimed). Not-an-enclave or
  * already-dropped -> CDB_E_NOT_FOUND. */
