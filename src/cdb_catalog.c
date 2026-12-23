@@ -673,6 +673,18 @@ cdb_status cdb_catalog_create_store_domained(cdb_catalog *cat, const char *name,
                              cat->pager->hs.record.default_page_log2, domain_id, id);
 }
 
+cdb_status cdb_catalog_create_store_ex_domained(cdb_catalog *cat, const char *name, size_t len,
+                                                uint32_t model, const void *vector,
+                                                size_t vector_len, uint64_t domain_id,
+                                                uint64_t *id)
+{
+    /* A store with both settings (its row-group / index roots) and an enclave domain
+     * (M27 CR5b): every page it writes is encrypted at rest under the domain's key.
+     * Default page size; the caller has validated the domain is a live, open enclave. */
+    return create_store_impl(cat, name, len, model, vector, vector_len,
+                             cat->pager->hs.record.default_page_log2, domain_id, id);
+}
+
 cdb_status cdb_catalog_create_store_paged(cdb_catalog *cat, const char *name, size_t len,
                                           uint32_t model, uint32_t page_log2, uint64_t *id)
 {

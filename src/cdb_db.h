@@ -424,6 +424,8 @@ struct cdb_table_store {
     size_t before_len; /* the row before an apply (cdb_table_apply_before) */
     uint32_t before_schema;
     int before_live;
+    uint64_t domain_id; /* M27 CR5b: enclave domain (0 = public); binds the table's
+                         * own indexes so their pages encrypt at rest. */
 };
 
 /* Caller memory for n open stores of each kind, without an allocator. */
@@ -855,6 +857,10 @@ int cdb_db_enclave_writes_refused(cdb_db *db, uint64_t domain);
 /* CR5: the store's encryption domain (0 = public), for binding a store's indexes
  * to the domain (cdb_index_set_domain). Model-layer only, never inside the pager. */
 uint64_t cdb_db_store_domain(cdb_db *db, uint64_t store_id);
+/* M27 CR5b: 1 if enclave_id names a currently open/attached enclave slot (its page
+ * key is resident), else 0. Used to fail-closed before creating a table in an
+ * enclave whose key is absent. */
+int cdb_db_enclave_is_open(cdb_db *db, uint64_t enclave_id);
 cdb_status cdb_db_find_store(cdb_db *db, const char *name, size_t len, uint64_t *id, int *found);
 cdb_status cdb_db_drop_store(cdb_db *db, uint64_t id);
 cdb_status cdb_db_add_schema(cdb_db *db, uint64_t store_id, const void *schema, size_t len,
