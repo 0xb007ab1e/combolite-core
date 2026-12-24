@@ -94,6 +94,14 @@ typedef struct cdb_vec_hit {
 cdb_status cdb_vec_create(cdb_db *db, const char *name, size_t len, const cdb_vec_config *cfg,
                           uint64_t *id);
 
+/* As cdb_vec_create, but the collection lives in an open enclave (M27 CR5d, spec
+ * 12.8): every block page (the vectors) and every index it owns -- entry map, block
+ * map, source refs, and the neighbour graph -- is encrypted at rest under the
+ * enclave's domain key. Fails CDB_E_INVALID_ARG if enclave_id is 0, CDB_E_SECURITY
+ * if that enclave is not open. */
+cdb_status cdb_vec_create_in_enclave(cdb_db *db, const char *name, size_t len,
+                                     const cdb_vec_config *cfg, uint64_t enclave_id, uint64_t *id);
+
 /* Copies the collection's settings; model and version go to the caller's
  * buffers (CDB_VEC_MODEL_MAX bytes each) and are not NUL-terminated. */
 cdb_status cdb_vec_describe(cdb_db *db, uint64_t store, cdb_vec_config *cfg, char *model,
