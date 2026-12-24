@@ -372,6 +372,7 @@ struct cdb_vec_coll {
 /* An open time-series store (cdb_ts.h). */
 struct cdb_ts_store {
     cdb_slot slot;       /* first: in_use, store_id, use (cdb_slots.h) */
+    uint64_t domain_id;  /* CR5e (spec 12.8): enclave domain for at-rest encryption, 0 = public */
     int dirty;           /* next_entry changed since the catalog has it */
     int held_any;        /* late points may be held, to fold in at reconciliation */
     uint64_t next_entry; /* the next series ID */

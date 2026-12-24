@@ -81,6 +81,14 @@ size_t cdb_ts_work_size(void);
 cdb_status cdb_ts_create(cdb_db *db, const char *name, size_t len, unsigned late_mode,
                          int64_t lateness, uint64_t *store);
 
+/* As cdb_ts_create, but the store lives in an open enclave (M27 CR5e, spec 12.8):
+ * every block page (the data points) and every index it owns -- series keys, series
+ * records, the block index, and the held-point buffer -- is encrypted at rest under
+ * the enclave's domain key. Fails CDB_E_INVALID_ARG if enclave_id is 0,
+ * CDB_E_SECURITY if that enclave is not open. */
+cdb_status cdb_ts_create_in_enclave(cdb_db *db, const char *name, size_t len, unsigned late_mode,
+                                    int64_t lateness, uint64_t enclave_id, uint64_t *store);
+
 /* Finds a series by key, as the open transaction (if any) sees it. With def,
  * inside a transaction, creates it when missing; an existing series is
  * returned as is, whatever def says. *created says which. CDB_E_NOT_FOUND
