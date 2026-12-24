@@ -345,8 +345,9 @@ struct cdb_doc_pool {
 
 /* An open vector collection (cdb_vec.h). */
 struct cdb_vec_coll {
-    cdb_slot slot;   /* first: in_use, store_id, use (cdb_slots.h) */
-    int dirty;       /* next_entry changed since the catalog has it */
+    cdb_slot slot;      /* first: in_use, store_id, use (cdb_slots.h) */
+    uint64_t domain_id; /* CR5d (spec 12.8): enclave domain for at-rest encryption, 0 = public */
+    int dirty;          /* next_entry changed since the catalog has it */
     uint8_t elem;    /* cdb_vector_elem */
     uint8_t measure; /* base measure, CDB_VEC_* */
     uint8_t norms;   /* blocks cache each vector's norm */

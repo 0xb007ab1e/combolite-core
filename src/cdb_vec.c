@@ -86,6 +86,28 @@ static uint8_t *vbuf(cdb_db *db, unsigned i)
  * payload being assembled for writing; V_CURSOR: an index cursor's page. */
 enum { V_BLOCK = 0, V_BUILD = 1, V_CURSOR = 2 };
 
+/* CR5d (spec 12.8): bind the collection's enclave domain onto every index it
+ * owns, so each index node/overflow page is sealed at rest by cdb_pager_write.
+ * The block pages (the vectors themselves) are stamped separately in
+ * block_write. A no-op for a public collection (domain 0). Binds only the
+ * indexes that exist for this collection (graph set when graph_on, changes when
+ * changes_on), so it is safe before the graph indexes are created. */
+static void coll_bind_domain(cdb_db *db, coll *c)
+{
+    if (c->domain_id == 0)
+        return;
+    cdb_index_set_domain(&c->entries, db, c->domain_id);
+    cdb_index_set_domain(&c->blocks, db, c->domain_id);
+    cdb_index_set_domain(&c->sources, db, c->domain_id);
+    if (c->graph_on) {
+        cdb_index_set_domain(&c->graph, db, c->domain_id);
+        cdb_index_set_domain(&c->reverse, db, c->domain_id);
+        cdb_index_set_domain(&c->pending, db, c->domain_id);
+    }
+    if (c->changes_on)
+        cdb_index_set_domain(&c->changes, db, c->domain_id);
+}
+
 /* -------------------------------------------------------- layout */
 
 /* Bytes one vector takes in a block: binary vectors pack 8 dimensions per
@@ -355,6 +377,7 @@ static cdb_status coll_get(cdb_db *db, uint64_t store, coll **out)
         != CDB_OK)
         return s;
     free_slot->slot.store_id = store;
+    free_slot->domain_id = info.domain_id; /* CR5d: enclave at-rest domain, 0 = public */
     free_slot->slots = block_slots(db, free_slot);
     if (free_slot->slots == 0)
         return CDB_E_CORRUPT;
@@ -386,6 +409,7 @@ static cdb_status coll_get(cdb_db *db, uint64_t store, coll **out)
         && (s = cdb_index_open(&free_slot->changes, &db->pager, roots[6], &db->cfg.catalog_work))
                != CDB_OK)
         return s;
+    coll_bind_domain(db, free_slot); /* CR5d: seal every index of an enclave collection */
     free_slot->slot.in_use = 1;
     cdb_slots_touch(db, &db->vec_slots, free_slot);
     *out = free_slot;
@@ -428,20 +452,37 @@ cdb_status cdb_vec_flush(cdb_db *db)
  * 14.12.5), and the store record in one commit. Norms are cached only for
  * cosine. */
 static cdb_status vec_create_in(cdb_db *db, const char *name, size_t len, const cdb_vec_config *cfg,
-                                uint64_t *id);
+                                uint64_t enclave_id, uint64_t *id);
 
 cdb_status cdb_vec_create(cdb_db *db, const char *name, size_t len, const cdb_vec_config *cfg,
                           uint64_t *id)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = vec_create_in(db, name, len, cfg, id);
+    r = vec_create_in(db, name, len, cfg, 0, id);
+    cdb_db_unlock(db);
+    return r;
+}
+
+cdb_status cdb_vec_create_in_enclave(cdb_db *db, const char *name, size_t len,
+                                     const cdb_vec_config *cfg, uint64_t enclave_id, uint64_t *id)
+{
+    cdb_status r;
+    if (enclave_id == 0)
+        return CDB_E_INVALID_ARG;
+    cdb_db_lock(db);
+    /* The enclave must be open, so its key is in memory to seal the pages;
+     * fail closed otherwise (spec 12.8) -- mirrors cdb_table_create_in_enclave. */
+    if (!cdb_db_enclave_is_open(db, enclave_id))
+        r = CDB_E_SECURITY;
+    else
+        r = vec_create_in(db, name, len, cfg, enclave_id, id);
     cdb_db_unlock(db);
     return r;
 }
 
 static cdb_status vec_create_in(cdb_db *db, const char *name, size_t len, const cdb_vec_config *cfg,
-                                uint64_t *id)
+                                uint64_t enclave_id, uint64_t *id)
 {
     uint8_t settings[CDB_CATALOG_SETTINGS_MAX];
     size_t slen;
@@ -460,6 +501,7 @@ static cdb_status vec_create_in(cdb_db *db, const char *name, size_t len, const 
         || cfg->model_version_len == 0 || cfg->model_version_len > CDB_VEC_MODEL_MAX)
         return CDB_E_INVALID_ARG;
     memset(&c, 0, sizeof c);
+    c.domain_id = enclave_id; /* CR5d: 0 = public; non-zero seals pages + indexes at rest */
     c.elem = (uint8_t)cfg->elem;
     c.dims = cfg->dims;
     c.measure = (uint8_t)cfg->measure;
@@ -491,10 +533,15 @@ static cdb_status vec_create_in(cdb_db *db, const char *name, size_t len, const 
     /* A writer that would not keep the log may only read this file (spec 14.12.5). */
     db->pager.hs.record.rocompat_flags |= CDB_FEATURE_RO_VEC_CHANGES;
     if (s == CDB_OK)
+        coll_bind_domain(db, &c); /* CR5d: seal the indexes just created (no-op if public) */
+    if (s == CDB_OK)
         s = encode_settings(db, cfg, &c, settings, sizeof settings, &slen);
     if (s == CDB_OK)
-        s = cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_VECTOR, settings, slen,
-                                        &got);
+        s = enclave_id != 0
+                ? cdb_catalog_create_store_ex_domained(&db->catalog, name, len, CDB_MODEL_VECTOR,
+                                                        settings, slen, enclave_id, &got)
+                : cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_VECTOR, settings,
+                                              slen, &got);
     if (s == CDB_OK && got != *id)
         s = CDB_E_CORRUPT;
     return cdb_db_catalog_end(db, s);
@@ -883,6 +930,11 @@ static cdb_status block_write(cdb_db *db, const coll *c, uint64_t lid, const blo
     memset(&t, 0, sizeof t);
     t.type = CDB_PAGE_TYPE_VECTOR;
     t.store_id = c->slot.store_id;
+    if (c->domain_id != 0) {
+        cdb_status ds = cdb_db_domain_stamp(db, c->domain_id, &t); /* CR5d: seal the vectors at rest */
+        if (ds != CDB_OK)
+            return ds;
+    }
     return cdb_pager_write(&db->pager, lid, &t, nb, len);
 }
 
@@ -3054,6 +3106,13 @@ static cdb_status vec_create_graph_in(cdb_db *db, uint64_t store, uint32_t k)
     if (s == CDB_OK)
         s = cdb_index_create(&c->pending, &db->pager, store, CDB_INDEX_FLAG_UNIQUE,
                              &db->cfg.catalog_work);
+    if (s == CDB_OK && c->domain_id != 0) {
+        /* CR5d: seal the neighbour graph indexes before the backfill puts; the
+         * similarity topology is as sensitive as the vectors. */
+        cdb_index_set_domain(&c->graph, db, c->domain_id);
+        cdb_index_set_domain(&c->reverse, db, c->domain_id);
+        cdb_index_set_domain(&c->pending, db, c->domain_id);
+    }
     if (s == CDB_OK) {
         /* Every vector already there is queued. */
         cdb_index_cursor cur;
