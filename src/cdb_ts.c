@@ -57,6 +57,21 @@ static uint8_t *tbuf(cdb_db *db, unsigned i)
     return db->cfg.ts_buffers + (size_t)i * db->pager.page_size;
 }
 
+/* CR5e (spec 12.8): bind the store's enclave domain onto every index it owns, so each
+ * index node/overflow page is sealed at rest by cdb_pager_write. The block pages (the
+ * data points) are stamped separately in blk_write. A no-op for a public store
+ * (domain 0). The series keys (metric names/tags), the series records, and the block
+ * index are as sensitive as the points. */
+static void ts_bind_domain(cdb_db *db, ts_store *t)
+{
+    if (t->domain_id == 0)
+        return;
+    cdb_index_set_domain(&t->keys, db, t->domain_id);
+    cdb_index_set_domain(&t->series, db, t->domain_id);
+    cdb_index_set_domain(&t->blocks, db, t->domain_id);
+    cdb_index_set_domain(&t->held, db, t->domain_id);
+}
+
 static size_t capacity(const cdb_db *db)
 {
     return cdb_page_capacity(db->pager.fmt, db->pager.page_size);
@@ -180,6 +195,7 @@ static cdb_status ts_get(cdb_db *db, uint64_t store, ts_store **out)
         return s;
     free_slot = (ts_store *)slot;
     free_slot->slot.store_id = store;
+    free_slot->domain_id = info.domain_id; /* CR5e: enclave at-rest domain, 0 = public */
     free_slot->next_entry = info.next_entry_id ? info.next_entry_id : 1;
     free_slot->late_mode = (uint8_t)v[0];
     free_slot->lateness = v[1];
@@ -194,6 +210,7 @@ static cdb_status ts_get(cdb_db *db, uint64_t store, ts_store **out)
         || (s = cdb_index_open(&free_slot->held, &db->pager, (uint64_t)v[5], &db->cfg.catalog_work))
                != CDB_OK)
         return s;
+    ts_bind_domain(db, free_slot); /* CR5e: seal every index of an enclave store */
     {
         /* Whether late points wait to be folded in; a value too large for
          * no buffer at all is one. */
@@ -224,20 +241,37 @@ int cdb_ts_is_open(cdb_db *db, uint64_t store)
 /* A catalog change: the four indexes are created for the ID the store will
  * get, then the store record naming them, all in one commit. */
 static cdb_status ts_create_in(cdb_db *db, const char *name, size_t len, unsigned late_mode,
-                               int64_t lateness, uint64_t *store);
+                               int64_t lateness, uint64_t enclave_id, uint64_t *store);
 
 cdb_status cdb_ts_create(cdb_db *db, const char *name, size_t len, unsigned late_mode,
                          int64_t lateness, uint64_t *store)
 {
     cdb_status r;
     cdb_db_lock(db);
-    r = ts_create_in(db, name, len, late_mode, lateness, store);
+    r = ts_create_in(db, name, len, late_mode, lateness, 0, store);
+    cdb_db_unlock(db);
+    return r;
+}
+
+cdb_status cdb_ts_create_in_enclave(cdb_db *db, const char *name, size_t len, unsigned late_mode,
+                                    int64_t lateness, uint64_t enclave_id, uint64_t *store)
+{
+    cdb_status r;
+    if (enclave_id == 0)
+        return CDB_E_INVALID_ARG;
+    cdb_db_lock(db);
+    /* The enclave must be open, so its key is in memory to seal the pages; fail
+     * closed otherwise (spec 12.8) -- mirrors cdb_vec_create_in_enclave. */
+    if (!cdb_db_enclave_is_open(db, enclave_id))
+        r = CDB_E_SECURITY;
+    else
+        r = ts_create_in(db, name, len, late_mode, lateness, enclave_id, store);
     cdb_db_unlock(db);
     return r;
 }
 
 static cdb_status ts_create_in(cdb_db *db, const char *name, size_t len, unsigned late_mode,
-                               int64_t lateness, uint64_t *store)
+                               int64_t lateness, uint64_t enclave_id, uint64_t *store)
 {
     uint8_t settings[CDB_CATALOG_SETTINGS_MAX];
     size_t slen;
@@ -259,6 +293,7 @@ static cdb_status ts_create_in(cdb_db *db, const char *name, size_t len, unsigne
     if (found)
         return cdb_db_catalog_end(db, CDB_E_EXISTS);
     memset(&t, 0, sizeof t);
+    t.domain_id = enclave_id; /* CR5e: 0 = public; non-zero seals pages + indexes at rest */
     t.late_mode = (uint8_t)late_mode;
     t.lateness = lateness;
     *store = cdb_catalog_next_store_id(&db->catalog);
@@ -274,10 +309,16 @@ static cdb_status ts_create_in(cdb_db *db, const char *name, size_t len, unsigne
         s = cdb_index_create(&t.held, &db->pager, *store,
                              CDB_INDEX_FLAG_UNIQUE | CDB_INDEX_FLAG_PREFIX, &db->cfg.catalog_work);
     if (s == CDB_OK)
+        ts_bind_domain(db, &t); /* CR5e: seal the indexes just created (no-op if public) */
+    if (s == CDB_OK)
         s = encode_settings(db, &t, settings, sizeof settings, &slen);
     if (s == CDB_OK)
-        s = cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_TIME_SERIES, settings,
-                                        slen, &got);
+        s = enclave_id != 0
+                ? cdb_catalog_create_store_ex_domained(&db->catalog, name, len,
+                                                       CDB_MODEL_TIME_SERIES, settings, slen,
+                                                       enclave_id, &got)
+                : cdb_catalog_create_store_ex(&db->catalog, name, len, CDB_MODEL_TIME_SERIES,
+                                              settings, slen, &got);
     if (s == CDB_OK && got != *store)
         s = CDB_E_CORRUPT;
     return cdb_db_catalog_end(db, s);
@@ -1451,6 +1492,11 @@ static cdb_status blk_write(cdb_db *db, const ts_store *t, uint64_t lid, const u
     memset(&h, 0, sizeof h);
     h.type = CDB_PAGE_TYPE_TS_BLOCK;
     h.store_id = t->slot.store_id;
+    if (t->domain_id != 0) {
+        cdb_status ds = cdb_db_domain_stamp(db, t->domain_id, &h); /* CR5e: seal the points at rest */
+        if (ds != CDB_OK)
+            return ds;
+    }
     return cdb_pager_write(&db->pager, lid, &h, pl, len);
 }
 
@@ -1463,7 +1509,12 @@ static cdb_status blk_store(cdb_db *db, const ts_store *t, uint64_t series, int6
 {
     uint8_t k[16];
     cdb_status s;
-    if (cdb_nib_fits(db, len)) {
+    /* CR5e (spec 12.8): the nibblet store is a single shared, domain-0 (plaintext)
+     * structure, so an enclave series MUST NOT pack a small block there -- that would
+     * leak the points at rest and cross the enclave's crash-recovery boundary. An
+     * enclave block always takes a domain-stamped page below (blk_write), mirroring the
+     * document layer (cdb_doc.c). Public stores keep the nibblet fast path. */
+    if (cdb_nib_fits(db, len) && t->domain_id == 0) {
         if (old && cdb_nib_is(old)) {
             int fits = 0;
             s = cdb_nib_rewrite(db, old, t->slot.store_id, CDB_NIB_KIND_TS_BLOCK, k,
