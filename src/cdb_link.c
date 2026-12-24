@@ -672,6 +672,19 @@ static cdb_status put_link(cdb_db *db, uint8_t mode, uint64_t type, cdb_ref sour
     return cdb_tx_put(db, db->links.store_id, 0, CDB_OP_LINK, p, sizeof p);
 }
 
+/* M27 CR5c: an endpoint that resolves to an enclave (domained) store must be passed
+ * as an opaque reference (cdb_ref_opaque), so the public $links index never records a
+ * real enclave store/entry -- the relationship stays pseudonymized at rest while the
+ * entity content is already encrypted in its own store (CR5a/b). A raw entry/point
+ * ref into an enclave is refused (fail closed, CDB_E_SECURITY). An opaque ref, a
+ * public store, or an unknown store passes. */
+static cdb_status ref_enclave_guard(cdb_db *db, cdb_ref r)
+{
+    if (r.flags & CDB_REF_OPAQUE)
+        return CDB_OK;
+    return cdb_db_store_domain(db, r.store) != 0 ? CDB_E_SECURITY : CDB_OK;
+}
+
 static cdb_status link_add_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref target,
                               float weight, int64_t time);
 
@@ -695,6 +708,9 @@ static cdb_status link_add_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_ref
         return s;
     if (weight != weight)
         return CDB_E_INVALID_ARG; /* NaN */
+    if ((s = ref_enclave_guard(db, source)) != CDB_OK
+        || (s = ref_enclave_guard(db, target)) != CDB_OK)
+        return s; /* CR5c: an enclave endpoint must be opaque */
     if ((s = ref_live(db, source, &live)) != CDB_OK)
         return s;
     if (!live)
@@ -753,6 +769,9 @@ static cdb_status link_reinforce_in(cdb_db *db, uint64_t type, cdb_ref source, c
         return s;
     if (weight != weight)
         return CDB_E_INVALID_ARG;
+    if ((s = ref_enclave_guard(db, source)) != CDB_OK
+        || (s = ref_enclave_guard(db, target)) != CDB_OK)
+        return s; /* CR5c: an enclave endpoint must be opaque */
     if ((s = tx_state(db, type, source, target, &state)) != CDB_OK)
         return s;
     if (state != LIVE)
@@ -785,6 +804,9 @@ static cdb_status link_remove_in(cdb_db *db, uint64_t type, cdb_ref source, cdb_
     cdb_status s;
     if ((s = tx_ready(db, type, &ti)) != CDB_OK)
         return s;
+    if ((s = ref_enclave_guard(db, source)) != CDB_OK
+        || (s = ref_enclave_guard(db, target)) != CDB_OK)
+        return s; /* CR5c: an enclave endpoint must be opaque */
     if ((s = tx_state(db, type, source, target, &state)) != CDB_OK)
         return s;
     if (state != LIVE)
